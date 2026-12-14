@@ -18,7 +18,13 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
 
     selected = canonical_event_ids(corrective_event_ids)
     review = get(db, m.ReviewItem, review_id)
-    if review.code != "actual_shortage" or not review.event_id:
+    from app.portfolio.review_workspace import original_review_code
+
+    eligible = review.code == "actual_shortage" or (
+        review.code == "software_limitation"
+        and original_review_code(db, review) == "actual_shortage"
+    )
+    if not eligible or not review.event_id:
         fail("review_type", "Choose an actual shortage alert with an originating event")
     event = get(db, m.Event, review.event_id)
     through = through or date.today()
@@ -173,22 +179,25 @@ def legacy_allocation_candidates(
         obs = db.get(m.BankObservation, obs_id) if obs_id else None
         if not obs or obs.account_id != account_id:
             continue
-        try:
-            state = observation_state(db, obs.id, event.date)
-            normalized_cash(db, obs, state)
-        except Problem:
-            continue
         selected = [r for r in historical_rows if r["event_id"] == candidate.id]
         delta = sum(
             r["debit_cents"] - r["credit_cents"]
             for r in selected
             if fund_id is None or r["fund_id"] == fund_id
         )
-        if (
+        transfers_scope = bool(
             selected
-            and sum(r["debit_cents"] - r["credit_cents"] for r in selected) == 0
             and delta > 0
-        ):
+            and sum(r["debit_cents"] - r["credit_cents"] for r in selected) == 0
+        )
+        if fast_path and not transfers_scope:
+            continue
+        try:
+            state = observation_state(db, obs.id, event.date)
+            normalized_cash(db, obs, state)
+        except Problem:
+            continue
+        if transfers_scope:
             legacy.append(
                 {
                     "event_id": candidate.id,

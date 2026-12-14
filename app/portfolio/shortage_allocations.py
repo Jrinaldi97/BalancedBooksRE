@@ -256,7 +256,10 @@ def validate_allocations(db, assessment, event_ids):
             validate_coverage(
                 db, scope(db, bank_id), date.fromisoformat(assessment["as_of"])
             )
-        rows = ledger(db, alert_date, account_id=bank_id)
+        from app.portfolio.ledger_snapshot import LedgerSnapshot
+
+        snapshot = LedgerSnapshot(db, alert_date, account_id=bank_id, adjustments=False)
+        rows = snapshot.project(alert_date)
         days = sorted(
             {start, alert_date}
             | {
@@ -281,7 +284,7 @@ def validate_allocations(db, assessment, event_ids):
             }
         )
         for day in days:
-            dated = ledger(db, day, account_id=bank_id)
+            dated = snapshot.project(day)
             for _, replacement_fund in sorted(
                 (p for p in replacements if p[0] == bank_id), key=repr
             ):

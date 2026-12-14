@@ -88,7 +88,7 @@ def context(db: Session = Depends(get_db)):
     from pathlib import Path
     from sqlalchemy import inspect, text
     from app.models.settings import Settings
-    from app import __version__
+    from app import __version__, UPSTREAM_BASE_VERSION
 
     reports.read_snapshot(db)
     company = db.query(Settings).filter_by(key="company_name").first()
@@ -103,8 +103,10 @@ def context(db: Session = Depends(get_db)):
             "company_name": company.value if company else None,
             "company_file": Path(database).name if database else None,
             "database_engine": db.get_bind().dialect.name,
-            "upstream_base_version": __version__,
-            "portfolio_release": "2026.11-fund-attribution.9",
+            "upstream_base_version": UPSTREAM_BASE_VERSION,
+            "app_version": __version__,
+            "upstream_reviewed_version": "2.32.0",
+            "portfolio_release": "2026.12-source-evidence.2.32.0",
             "schema_revisions": versions,
             "command_schema_digest": svc.digest(commands()),
             "company_session_id": runtime.company_session_id(db),
@@ -849,6 +851,46 @@ def reconciliation_revision_state(ident: int, db: Session = Depends(get_db)):
 
     try:
         return reconciliation_state(db, ident)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/books-check")
+def books_check(
+    entity_id: int | None = None,
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+    check: Literal["journals", "bank_statements"] = "journals",
+):
+    from app.portfolio.books_check import books_check as inspect_journals
+
+    try:
+        return inspect_journals(
+            db, entity_id, after_id, limit, expected_book_digest, check
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/fund-rollforward")
+def fund_rollforward(
+    account_id: int,
+    fund_id: int,
+    start: date,
+    end: date,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.dated_balances import fund_rollforward as report
+
+    try:
+        return report(
+            db, account_id, fund_id, start, end, offset, limit, expected_book_digest
+        )
     except svc.Problem as exc:
         raise error(exc) from exc
 

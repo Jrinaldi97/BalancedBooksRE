@@ -5,6 +5,7 @@ from datetime import date
 from sqlalchemy import or_, func, literal_column, true, select, union_all
 from app.portfolio import models as m
 from app.portfolio.allocations import DIMENSIONS
+from app.portfolio.prefunding import ancestry, revisions
 from app.portfolio.service import get, values, digest
 from app.portfolio.reports import read_snapshot
 from app.portfolio.ledger_snapshot import LedgerSnapshot
@@ -79,12 +80,20 @@ def observation_states(db, observation_ids, through=None):
         m.Event, m.Event.id == roots.c.event_id
     ):
         add(ident, event)
+    revised = {}
     frontier = set(events)
     while frontier:
+        attributions = [
+            events[i].source.get("observation_id")
+            for i in frontier
+            if events[i].kind == "source_cash_attribution"
+        ]
+        if attributions:
+            revised.update(revisions(db, attributions))
         source_ids = {
             ident
             for event_id in frontier
-            for ident in (events[event_id].source or {}).get("source_event_ids", [])
+            for ident in ancestry(events[event_id], revised)
             if type(ident) is int and ident > 0
         } - events.keys()
         children = (
@@ -100,7 +109,7 @@ def observation_states(db, observation_ids, through=None):
             edges[event.corrects_id].add(event.id)
         edges[event.id].update(
             ident
-            for ident in (event.source or {}).get("source_event_ids", [])
+            for ident in ancestry(event, revised)
             if type(ident) is int and ident in events
         )
     for identifiers in per_observation.values():
@@ -188,6 +197,7 @@ def observation_states(db, observation_ids, through=None):
                 entities.get(obs.account_id),
                 links[ident],
                 associations[ident],
+                {i: revised[i] for i in active if i in revised},
             )
         )
     return result
@@ -206,6 +216,7 @@ def _assemble_state(
     entity_id,
     counterparty_links,
     transfer_associations,
+    revised,
 ):
     residuals = {}
     cash = defaultdict(int)
@@ -283,6 +294,8 @@ def _assemble_state(
         "reviews": reviews,
         "scope": "Explicit observation references and correction descendants; unrelated journals are not inferred.",
     }
+    if revised:
+        state["correction_source_revisions"] = [values(r) for r in revised.values()]
     if counterparty_links:
         state["counterparty_links"] = counterparty_links
     if transfer_associations:
@@ -302,6 +315,7 @@ def _assemble_state(
                 rows=cash_rows,
                 events={ident: events[ident] for ident in active},
                 entity_id=entity_id,
+                revised=revised,
             )
             state["cash_lineage"] = {
                 "supported": True,

@@ -4,7 +4,7 @@ An independently modified, single-user Mac fork of SlowBooks Pro 2026 for real-e
 
 ## Everyday use
 
-Open BalancedBooksRE for the portfolio overview, bank activity, review queue, statements and entity/property setup. Give local Codex bank exports and supporting information. Codex uses authenticated tools to import, classify and post supported activity. Uncertain observed movements can be posted to suspense and remain visible for clarification. Imported activity is never silently classified merely from a matching amount.
+Almost all day-to-day work uses the BBRE plugin in ChatGPT Desktop / Codex on Mac, often alongside the Accounting skill. Native tools cover the portfolio overview, bank activity, reviews and statements. The GUI also supports entity and property setup. Give local Codex bank exports and supporting information. Codex uses authenticated tools to import, classify and post supported activity. Uncertain observed movements can be posted to suspense and remain visible for clarification. Imported activity is never silently classified merely from a matching amount.
 
 The default overview follows bank postings. The four financial statements are available on accrual and a defined modified-cash basis, with source entries, reconciliation checks and limitations. Income received and expenses paid are separate management measures. Principal, owner capital, refundable deposits and interentity transfers are not ordinary income/expense.
 

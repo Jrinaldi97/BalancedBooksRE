@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+app="$HOME/Applications/BalancedBooksRE.app/Contents/MacOS/BalancedBooksRE"
+if [ ! -x "$app" ]; then
+    app="/Applications/BalancedBooksRE.app/Contents/MacOS/BalancedBooksRE"
+fi
+if [ ! -x "$app" ]; then
+    printf '%s\n' 'BBRE could not find the BalancedBooksRE macOS executable.' >&2
+    exit 1
+fi
+exec "$app" --mcp "$@"

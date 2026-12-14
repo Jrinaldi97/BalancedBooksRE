@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "bbre": {
+      "type": "stdio",
+      "command": "./scripts/start-bbre",
+      "args": []
+    }
+  }
+}

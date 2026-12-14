@@ -899,6 +899,16 @@ class LinkExistingCard(Input):
     evidence: str = Field(min_length=1)
 
 
+class DistinguishPrefunding(Input):
+    observation_id: Id
+    correction_event_id: Id
+    transfer_withdrawal_id: Id
+    transfer_deposit_id: Id
+    expected_state_digest: str = Field(min_length=64, max_length=64)
+    evidence: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+
+
 class RetypeReview(Input):
     review_id: Id
     expected_code: str = Field(min_length=1, max_length=50)
@@ -987,6 +997,7 @@ class IdentityMapping(Input):
 
 CONTRACTS.update(
     link_existing_card_journal=LinkExistingCard,
+    distinguish_prefunding_evidence=DistinguishPrefunding,
     retype_review=RetypeReview,
     record_transaction_research=ResearchInput,
     link_observation_application=ObservationApplication,

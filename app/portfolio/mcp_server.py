@@ -524,6 +524,40 @@ async def reconciliation_revision_state(reconciliation_id: int) -> dict:
 
 
 @mcp.tool(annotations=READ)
+async def books_check(
+    entity_id: int | None = None,
+    after_id: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+    check: str = "journals",
+) -> dict:
+    """Check journals for balance and entity/line scope, or bank_statements for closing differences. Page exceptions with next_after_id and book_digest."""
+    return await request(
+        "GET",
+        "/books-check",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def fund_rollforward(
+    account_id: int,
+    fund_id: int,
+    start: str,
+    end: str,
+    offset: int = 0,
+    limit: int = 100,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Trace a bank fund's opening, dated source movements, conservative floor and closing cents. Continue with next_offset and book_digest."""
+    return await request(
+        "GET",
+        "/fund-rollforward",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
 async def outgoing_funding_assessment(observation_id: int) -> dict:
     """Assess an outgoing funding question and exact current source dependencies."""
     return await request(

@@ -264,6 +264,18 @@ def references_for(db: Session, txns) -> dict[int, str]:
     return out
 
 
+def _own_memo(line_memo, payee, description) -> str:
+    """A line's memo when it says something of its own: "" when it is
+    blank or only repeats the payee or the description."""
+    memo = (line_memo or "").strip()
+    if not memo or memo.casefold() in {
+        (payee or "").strip().casefold(),
+        (description or "").strip().casefold(),
+    }:
+        return ""
+    return memo
+
+
 def account_register(
     db: Session,
     account: Account,
@@ -348,6 +360,7 @@ def account_register(
                 "transaction_id": txn.id,
                 "date": txn.date.isoformat(),
                 "description": txn.description or tl.description or "",
+                "memo": _own_memo(tl.description, payees.get(txn.id), txn.description),
                 "payee": payees.get(txn.id, ""),
                 "reference": refs.get(txn.id, ""),
                 "debit": float(dr),

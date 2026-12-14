@@ -66,6 +66,26 @@ def liability_capacity(db, account_id, start, matches):
     }
 
 
+def fund_movements(packet, funds):
+    """Yield dated deltas, including the effective day of each allocation revision."""
+    for line in packet.rows:
+        posted = line["date"]
+        amounts = {line["fund_id"]: line["debit_cents"] - line["credit_cents"]}
+        by_day = {posted: (line["event_id"], amounts)}
+        for day, revision_id, components in packet.allocations.get(line["line_id"], ()):
+            amounts = defaultdict(int)
+            for component in components:
+                amounts[component.get("fund_id")] += component["amount_cents"]
+            by_day[max(posted, day.isoformat())] = (revision_id, amounts)
+        previous = {}
+        for day, (effective_event, amounts) in sorted(by_day.items()):
+            for fund in funds & (amounts.keys() | previous.keys()):
+                delta = amounts.get(fund, 0) - previous.get(fund, 0)
+                if delta:
+                    yield day, fund, delta, line, effective_event
+            previous = amounts
+
+
 def outgoing_fund_availability(packet, withdrawal_days):
     """Check historical closes and a withdrawal-day floor independent of bank ordering.
 
@@ -81,22 +101,8 @@ def outgoing_fund_availability(packet, withdrawal_days):
             "Review bank basis adjustments before certifying source cash",
         )
     changes = {fund: defaultdict(list) for fund in withdrawal_days}
-    for line in packet.rows:
-        posted = line["date"]
-        amounts = {line["fund_id"]: line["debit_cents"] - line["credit_cents"]}
-        by_day = {posted: amounts}
-        for day, _, components in packet.allocations.get(line["line_id"], ()):
-            amounts = defaultdict(int)
-            for component in components:
-                amounts[component.get("fund_id")] += component["amount_cents"]
-            by_day[max(posted, day.isoformat())] = amounts
-        previous = {}
-        for day, amounts in sorted(by_day.items()):
-            for fund in withdrawal_days.keys() & (amounts.keys() | previous.keys()):
-                delta = amounts.get(fund, 0) - previous.get(fund, 0)
-                if delta:
-                    changes[fund][day].append(delta)
-            previous = amounts
+    for day, fund, delta, _, _ in fund_movements(packet, withdrawal_days.keys()):
+        changes[fund][day].append(delta)
 
     proofs = []
     for fund, days in sorted(withdrawal_days.items()):
@@ -134,3 +140,73 @@ def outgoing_fund_availability(packet, withdrawal_days):
             }
         )
     return proofs
+
+
+def fund_rollforward(db, account_id, fund_id, start, end, offset, limit, expected):
+    from app.portfolio.service import scope, get, fail
+    from app.portfolio.reports import read_snapshot
+    from app.portfolio.agent_exports import book_digest
+
+    read_snapshot(db)
+    stamp = book_digest(db)
+    if (offset or expected is not None) and stamp != expected:
+        fail("stale_export", "Restart the report at the current book revision")
+    bank = scope(db, account_id)
+    fund = get(db, m.Fund, fund_id)
+    if bank.role != "bank" or fund.holder_entity_id != bank.entity_id or start > end:
+        fail(
+            "fund_scope",
+            "Select one bank and its holder's fund, with an ordered date range",
+        )
+    packet = LedgerSnapshot(db, end, account_id=account_id)
+    if packet.adjustments:
+        fail(
+            "funding_basis", "Review bank basis adjustments before tracing source cash"
+        )
+    movements = sorted(
+        fund_movements(packet, {fund_id}), key=lambda row: (row[0], row[3]["line_id"])
+    )
+    opening = sum(delta for day, _, delta, _, _ in movements if day < start.isoformat())
+    closing = opening
+    daily = {}
+    rows = []
+    for day, _, delta, line, effective_event in movements:
+        if day < start.isoformat():
+            continue
+        if day not in daily:
+            daily[day] = {"date": day, "opening_cents": closing, "floor_cents": closing}
+        closing += delta
+        daily[day]["floor_cents"] += min(0, delta)
+        daily[day]["closing_cents"] = closing
+        rows.append(
+            {
+                "date": day,
+                "line_id": line["line_id"],
+                "source_event_id": line["event_id"],
+                "effective_event_id": effective_event,
+                "delta_cents": delta,
+            }
+        )
+    page = rows[offset : offset + limit]
+    for row in page:
+        line = get(db, TransactionLine, row["line_id"])
+        event = get(db, m.Event, row["source_event_id"])
+        row.update(
+            memo=line.description or event.description,
+            observation_id=event.source.get("observation_id"),
+            day_balance=daily[row["date"]],
+        )
+    return {
+        "account_id": account_id,
+        "fund_id": fund_id,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "book_digest": stamp,
+        "opening_cents": opening,
+        "net_change_cents": closing - opening,
+        "closing_cents": closing,
+        "movement_count": len(rows),
+        "rows": page,
+        "next_offset": offset + limit if offset + limit < len(rows) else None,
+        "scope": "Recorded cash attribution. Daily floors charge debits before credits. Physical order within a day and sufficiency of source evidence require separate review.",
+    }

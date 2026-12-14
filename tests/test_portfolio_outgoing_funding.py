@@ -7,6 +7,9 @@ import uuid
 import pytest
 
 from app.portfolio import models as m
+from app.portfolio.allocations import DIMENSIONS
+from app.portfolio.books_check import books_check
+from app.portfolio.dated_balances import fund_rollforward
 from app.portfolio.outgoing_funding import outgoing_funding_assessment
 from app.portfolio.observation_state import observation_state
 from app.portfolio.reports import ledger
@@ -929,3 +932,100 @@ def test_attribution_respects_original_period_and_preview_state(funded):
         execute(db, cmd)
     assert exc.value.code == "closed_period"
     assert db.query(m.LineAllocation).count() == 0
+
+
+def test_prefunding_is_evidence_only_after_guarded_revision(funded):
+    db, entity, bank, unknown, own, obs, _, _ = funded
+    sender = account(db, entity, "other", "asset", "bank")
+    out = bank_rows(
+        db, sender, [{"date": "2026-01-05", "amount_cents": -3000}], "sender.csv"
+    )[0]
+    inc = bank_rows(
+        db, bank, [{"date": "2026-01-05", "amount_cents": 3000}], "receiver.csv"
+    )[0]
+    run(
+        db,
+        "match_transfer",
+        withdrawal_id=out,
+        deposit_id=inc,
+        purpose="internal",
+        item="prefund",
+        source_fund_id=own,
+        destination_fund_id=own,
+        evidence="Earlier reciprocal transfer",
+    )
+    original = db.get(m.BankObservation, obs).event_id
+    legs = [db.get(m.BankObservation, i).event_id for i in [out, inc]]
+    (component,) = observation_state(db, obs)["cash_lineage"]["effective_components"]
+    dims = {k: component[k] for k in DIMENSIONS}
+    assert dims["fund_id"] == unknown
+    correction = journal(
+        db,
+        entity,
+        "2026-01-10",
+        [ln(bank, 3000, **dims), ln(bank, -3000, **{**dims, "fund_id": own})],
+        kind="source_cash_attribution",
+        corrects_id=original,
+        source={"observation_id": obs, "source_event_ids": [original, *legs]},
+    )["event_id"]
+    old = observation_state(db, obs)
+    assert not old["cash_lineage"]["supported"]
+    data = dict(
+        observation_id=obs,
+        correction_event_id=correction,
+        transfer_withdrawal_id=out,
+        transfer_deposit_id=inc,
+        expected_state_digest=old["state_digest"],
+        evidence="Deposited before check",
+        source="Transfer receipt and cleared check",
+    )
+    with pytest.raises(Problem, match="earlier equal"):
+        run(
+            db,
+            "distinguish_prefunding_evidence",
+            **{**data, "transfer_deposit_id": out},
+        )
+    cmd = dict(
+        operation="distinguish_prefunding_evidence", key="partition-refs", data=data
+    )
+    result = execute(db, cmd)
+    assert result["cash_lineage"]["net_amount_cents"] == -3000
+    assert execute(db, cmd)["replayed"]
+    state = observation_state(db, obs)
+    assert not set(legs).intersection(state["event_ids"])
+    assert state["correction_source_revisions"][0]["payload"][
+        "supporting_event_ids"
+    ] == sorted(legs)
+    assert db.get(m.Event, correction).source["source_event_ids"] == [original, *legs]
+    assert state["state_digest"] != old["state_digest"]
+
+
+def test_check_and_rollforward(funded):
+    db, entity, bank, _, own, _, _, _ = funded
+    first = date(2026, 1, 1)
+    day = date(2026, 1, 10)
+    result = fund_rollforward(db, bank, own, first, day, 0, 1, None)
+    assert result["closing_cents"] == 10000 and result["opening_cents"] == 0
+    assert result["rows"][0]["day_balance"]["floor_cents"] == 0
+    assert (
+        fund_rollforward(db, bank, own, day, day, 0, 1, None)["opening_cents"] == 10000
+    )
+    with pytest.raises(Problem, match="Restart"):
+        fund_rollforward(db, bank, own, first, day, 1, 1, "stale")
+    assert books_check(db, entity, 0, 1, None)["exception_count"] == 0
+    rec = m.Reconciliation(
+        account_id=bank,
+        start=first,
+        end=day,
+        opening_cents=0,
+        ending_cents=6900,
+        result={},
+        actor="fixture",
+    )
+    db.add(rec)
+    db.flush()
+    check = books_check(db, entity, 0, 1, None, "bank_statements")
+    assert (
+        check["statements_checked"] == 1
+        and check["exceptions"][0]["difference_cents"] == 100
+    )

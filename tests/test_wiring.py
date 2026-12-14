@@ -279,6 +279,8 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("GET", "/api/portfolio/identity-mappings"),
     ("GET", "/api/portfolio/receipt-candidates"),
     ("GET", "/api/portfolio/movement-check"),
+    ("GET", "/api/portfolio/fund-rollforward"),
+    ("GET", "/api/portfolio/books-check"),
     ("POST", "/api/portfolio/review-workbook"),
     ("GET", "/api/portfolio/proposals/{ident}"),
     ("GET", "/api/portfolio/requests"),

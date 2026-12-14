@@ -1,0 +1,22 @@
+{
+  "name": "bbre",
+  "version": "2.32.0",
+  "description": "Use the local BalancedBooksRE app to review books, reconcile activity, and run supported accounting operations.",
+  "author": {
+    "name": "BalancedBooksRE"
+  },
+  "keywords": [
+    "BBRE",
+    "BalancedBooksRE",
+    "accounting"
+  ],
+  "interface": {
+    "displayName": "BBRE",
+    "shortDescription": "BalancedBooksRE accounting",
+    "longDescription": "Use the local BalancedBooksRE app to review books, reconcile activity, and run supported accounting operations.",
+    "developerName": "BalancedBooksRE",
+    "category": "Productivity"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

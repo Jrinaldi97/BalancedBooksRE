@@ -5,7 +5,9 @@ from app.portfolio import models as m
 from app.portfolio.allocations import DIMENSIONS
 
 
-def normalized_cash(db, obs, state, *, rows=None, events=None, entity_id=None):
+def normalized_cash(
+    db, obs, state, *, rows=None, events=None, entity_id=None, revised=None
+):
     from app.portfolio.service import fail, get, scope
     from app.portfolio.reports import ledger
 
@@ -26,6 +28,10 @@ def normalized_cash(db, obs, state, *, rows=None, events=None, entity_id=None):
         if events is not None
         else {i: get(db, m.Event, i) for i in state["event_ids"]}
     )
+    from app.portfolio.prefunding import ancestry, revisions
+
+    if revised is None:
+        revised = revisions(db, [obs.id])
     descendants = {obs.event_id}
     while True:
         expanded = descendants | {
@@ -40,7 +46,7 @@ def normalized_cash(db, obs, state, *, rows=None, events=None, entity_id=None):
             event.id not in descendants
             or source.get("observation_id", obs.id) != obs.id
             or any(i != obs.id for i in source.get("observation_ids", []))
-            or any(i not in descendants for i in source.get("source_event_ids", []))
+            or any(i not in descendants for i in ancestry(event, revised))
         ):
             fail(
                 "cash_lineage",
@@ -51,15 +57,11 @@ def normalized_cash(db, obs, state, *, rows=None, events=None, entity_id=None):
     scopes = defaultdict(int)
     for r in rows:
         e = events[r["event_id"]]
-        source = e.source or {}
         if (
             r["account_id"] != obs.account_id
             or r["entity_id"] != entity
             or r["date"] != obs.date.isoformat()
             or e.id not in descendants
-            or source.get("observation_id", obs.id) != obs.id
-            or any(i != obs.id for i in source.get("observation_ids", []))
-            or any(i not in descendants for i in source.get("source_event_ids", []))
         ):
             fail(
                 "cash_lineage",

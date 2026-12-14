@@ -4,6 +4,7 @@ from datetime import date
 from sqlalchemy import or_, select
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
+from app.portfolio.prefunding import distinguish_prefunding_evidence
 
 Record = m.ResearchRecord
 BLOCKED = {"software_limitation", "evidence_gap"}
@@ -528,6 +529,7 @@ RESEARCH_OPERATIONS = {
     f.__name__: f
     for f in (
         link_existing_card_journal,
+        distinguish_prefunding_evidence,
         retype_review,
         record_transaction_research,
         link_observation_application,
