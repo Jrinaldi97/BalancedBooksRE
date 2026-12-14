@@ -1,7 +1,7 @@
 {
   "name": "bbre",
-  "version": "2.32.0",
-  "description": "Use the local BalancedBooksRE app to review books, reconcile activity, and run supported accounting operations.",
+  "version": "2.32.1",
+  "description": "Review open flags, reconcile bank and fund activity, and prepare evidence-backed changes in the local BalancedBooksRE app on Mac.",
   "author": {
     "name": "BalancedBooksRE"
   },
@@ -13,9 +13,14 @@
   "interface": {
     "displayName": "BBRE",
     "shortDescription": "BalancedBooksRE accounting",
-    "longDescription": "Use the local BalancedBooksRE app to review books, reconcile activity, and run supported accounting operations.",
+    "longDescription": "Review open flags, reconcile bank and fund activity, and prepare evidence-backed changes in the local BalancedBooksRE app on Mac.",
     "developerName": "BalancedBooksRE",
-    "category": "Productivity"
+    "category": "Productivity",
+    "defaultPrompt": [
+      "Count open reviews by type in my selected BBRE company.",
+      "Trace the opening balance and activity for a property fund.",
+      "Compare bank statement ending balances with the BBRE ledger."
+    ]
   },
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"

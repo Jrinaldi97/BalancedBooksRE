@@ -348,7 +348,43 @@ def main():
     parser.add_argument(
         "--review-code", action="append", help="Review type to export (repeatable)"
     )
+    parser.add_argument(
+        "--preview-bank-file",
+        type=Path,
+        help="Preview a local bank export as paged JSON without opening a company",
+    )
+    parser.add_argument(
+        "--column-mapping",
+        default="{}",
+        help="JSON field-to-column mapping for CSV, XLS and XLSX",
+    )
+    parser.add_argument("--date-format", default="%Y-%m-%d")
+    parser.add_argument("--sheet")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument(
+        "--expected-preview-digest", help="First page's preview digest for continuation"
+    )
     args = parser.parse_args()
+    if args.preview_bank_file is not None:
+        os.environ["DATABASE_URL"] = "sqlite://"
+        from app.portfolio.imports import preview_bank_file
+        from app.portfolio.service import Problem
+
+        try:
+            page = preview_bank_file(
+                args.preview_bank_file,
+                json.loads(args.column_mapping),
+                args.date_format,
+                args.sheet,
+                args.offset,
+                args.limit,
+                args.expected_preview_digest,
+            )
+        except (OSError, ValueError, Problem) as exc:
+            parser.exit(2, f"{exc}\n")
+        print(json.dumps(page))
+        return 0
     args.data_dir = args.data_dir.resolve()
     filename = args.company_file or selected_company(args.data_dir)
     database, token_path, default_port = company_paths(args.data_dir, filename)

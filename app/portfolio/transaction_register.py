@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 import json
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
@@ -45,11 +45,80 @@ def inventory(db, codes=None, status="open", expected=None):
     )
 
 
-def register_page(db, codes, status, after_id, limit, expected):
+def register_page(
+    db,
+    codes,
+    status,
+    after_id,
+    limit,
+    expected,
+    entity_ids=None,
+    account_ids=None,
+    counts_only=False,
+):
     if after_id and not expected:
         fail("stale_export", "Supply the first page's book digest")
-    groups, summary = inventory(db, codes, status, expected)
-    ids = sorted(i for i in groups if i > after_id)[: limit + 1]
+    read_snapshot(db)
+    stamp = book_digest(db)
+    if expected and expected != stamp:
+        fail("stale_export", "Restart the register at the current book revision")
+
+    review = m.ReviewItem
+    oid = review.observation_id
+    selected = db.query(review)
+    if status:
+        selected = selected.filter(review.status == status)
+    if codes:
+        selected = selected.filter(review.code.in_(codes))
+    if entity_ids is not None:
+        selected = selected.filter(review.entity_id.in_(entity_ids))
+    if account_ids is not None:
+        observed = db.query(m.BankObservation.id).filter(
+            m.BankObservation.account_id.in_(account_ids)
+        )
+        selected = selected.filter(oid.in_(observed))
+    # One grouped scan serves both the totals and the page cursor. Repeating
+    # the scope query for overlap makes SQLite revisit the full review history.
+    by_type = Counter()
+    flags_per_observation = Counter()
+    types_per_observation = Counter()
+    unlinked = 0
+    for code, ident, count in selected.with_entities(
+        review.code, oid, func.count()
+    ).group_by(review.code, oid):
+        by_type[code] += count
+        if ident is None:
+            unlinked += count
+        else:
+            flags_per_observation[ident] += count
+            types_per_observation[ident] += 1
+    summary = dict(
+        book_digest=stamp,
+        snapshot_utc=datetime.now(timezone.utc).isoformat(),
+        flags=sum(by_type.values()),
+        distinct_transactions=len(flags_per_observation),
+        flags_without_observation=unlinked,
+        by_type=dict(by_type),
+        multiple_selected_types=sum(n > 1 for n in types_per_observation.values()),
+        multiple_selected_flags=sum(n > 1 for n in flags_per_observation.values()),
+    )
+    if counts_only:
+        return summary
+    ids = sorted(i for i in flags_per_observation if i > after_id)[: limit + 1]
+    groups = defaultdict(list)
+    for rid, ident, code in (
+        selected.with_entities(review.id, oid, review.code)
+        .filter(oid.in_(ids[:limit]))
+        .order_by(review.id)
+    ):
+        groups[ident].append((rid, code))
+    open_flags = defaultdict(list)
+    for rid, ident, code in (
+        db.query(review.id, oid, review.code)
+        .filter(oid.in_(ids[:limit]), review.status == "open")
+        .order_by(review.id)
+    ):
+        open_flags[ident].append(dict(review_id=rid, code=code))
     page = []
     for obs in (
         db.query(m.BankObservation)
@@ -62,12 +131,7 @@ def register_page(db, codes, status, after_id, limit, expected):
                 "selected_flags": [
                     dict(review_id=r, code=c) for r, c in groups[obs.id]
                 ],
-                "all_open_flags": [
-                    {"review_id": r, "code": c}
-                    for r, c in db.query(m.ReviewItem.id, m.ReviewItem.code)
-                    .filter_by(observation_id=obs.id, status="open")
-                    .order_by(m.ReviewItem.id)
-                ],
+                "all_open_flags": open_flags[obs.id],
             }
         )
     return {

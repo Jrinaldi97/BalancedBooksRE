@@ -30,13 +30,25 @@ class LedgerSnapshot:
     ):
         query = (
             db.query(
-                TransactionLine,
-                Transaction,
-                m.JournalScope,
-                m.LineScope,
-                m.AccountScope,
-                Account,
+                TransactionLine.id.label("line_id"),
+                TransactionLine.debit,
+                TransactionLine.credit,
+                Transaction.date,
+                Transaction.source_type,
+                m.JournalScope.event_id,
+                m.JournalScope.entity_id,
+                m.LineScope.unit_id,
+                m.LineScope.property_id,
+                m.LineScope.fund_id,
+                m.LineScope.counterparty_id,
+                m.LineScope.item,
+                m.LineScope.cash_flow,
+                m.AccountScope.role,
+                Account.id.label("account_id"),
+                Account.name,
+                Account.account_type,
             )
+            .select_from(TransactionLine)
             .join(Transaction, Transaction.id == TransactionLine.transaction_id)
             .join(m.JournalScope, m.JournalScope.transaction_id == Transaction.id)
             .join(m.LineScope, m.LineScope.line_id == TransactionLine.id)
@@ -92,29 +104,29 @@ class LedgerSnapshot:
                 (row.date, row.event_id, row.components)
             )
         self.rows = []
-        for ln, txn, js, dim, sc, acct in query.order_by(
+        for row in query.order_by(
             Transaction.date, Transaction.id, TransactionLine.id
-        ):
+        ).yield_per(256):
             self.rows.append(
                 {
-                    "line_id": ln.id,
-                    "classification_event_id": js.event_id,
-                    "event_id": js.event_id,
-                    "entity_id": js.entity_id,
-                    "date": txn.date.isoformat(),
-                    "account_id": acct.id,
-                    "name": acct.name,
-                    "type": acct.account_type.value,
-                    "role": sc.role,
-                    "cash_flow": dim.cash_flow,
-                    "debit_cents": cents(ln.debit),
-                    "credit_cents": cents(ln.credit),
-                    "unit_id": dim.unit_id,
-                    "property_id": dim.property_id,
-                    "fund_id": dim.fund_id,
-                    "counterparty_id": dim.counterparty_id,
-                    "item": dim.item,
-                    "opening": txn.source_type == "re_opening",
+                    "line_id": row.line_id,
+                    "classification_event_id": row.event_id,
+                    "event_id": row.event_id,
+                    "entity_id": row.entity_id,
+                    "date": row.date.isoformat(),
+                    "account_id": row.account_id,
+                    "name": row.name,
+                    "type": row.account_type.value,
+                    "role": row.role,
+                    "cash_flow": row.cash_flow,
+                    "debit_cents": cents(row.debit),
+                    "credit_cents": cents(row.credit),
+                    "unit_id": row.unit_id,
+                    "property_id": row.property_id,
+                    "fund_id": row.fund_id,
+                    "counterparty_id": row.counterparty_id,
+                    "item": row.item,
+                    "opening": row.source_type == "re_opening",
                     "virtual": False,
                 }
             )

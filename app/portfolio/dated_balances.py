@@ -188,14 +188,30 @@ def fund_rollforward(db, account_id, fund_id, start, end, offset, limit, expecte
             }
         )
     page = rows[offset : offset + limit]
-    for row in page:
-        line = get(db, TransactionLine, row["line_id"])
-        event = get(db, m.Event, row["source_event_id"])
-        row.update(
-            memo=line.description or event.description,
-            observation_id=event.source.get("observation_id"),
-            day_balance=daily[row["date"]],
+    if page:
+        details = (
+            db.query(
+                TransactionLine.id,
+                TransactionLine.description,
+                m.Event.description,
+                m.Event.source,
+            )
+            .join(
+                m.JournalScope,
+                m.JournalScope.transaction_id == TransactionLine.transaction_id,
+            )
+            .join(m.Event, m.Event.id == m.JournalScope.event_id)
+            .filter(TransactionLine.id.in_({r["line_id"] for r in page}))
         )
+        by_line = {
+            line_id: (line_memo or event_memo, source.get("observation_id"))
+            for line_id, line_memo, event_memo, source in details
+        }
+        for row in page:
+            memo, observation_id = by_line[row["line_id"]]
+            row.update(
+                memo=memo, observation_id=observation_id, day_balance=daily[row["date"]]
+            )
     return {
         "account_id": account_id,
         "fund_id": fund_id,

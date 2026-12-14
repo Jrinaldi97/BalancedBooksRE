@@ -136,3 +136,9 @@ def test_domain_rejection_is_mcp_tool_error(monkeypatch):
     monkeypatch.setattr(http.client, "HTTPConnection", Connection)
     with pytest.raises(ToolError, match="allocation_source_deficit"):
         asyncio.run(mcp_server.request("POST", "/commands", body={}))
+
+
+@pytest.mark.parametrize("scope", [{"entity_ids": []}, {"account_ids": []}])
+def test_empty_register_scope_cannot_widen_to_all_books(scope):
+    with pytest.raises(ValueError, match="scope IDs"):
+        asyncio.run(mcp_server.transaction_register(**scope))

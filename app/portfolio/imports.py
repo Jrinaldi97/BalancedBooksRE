@@ -1,8 +1,10 @@
-"""Deterministic CSV/XLSX/XLS normalization; no guessed dates or account identities."""
+"""Deterministic bank export normalization; no guessed dates or account identities."""
 
+import codecs
 import csv
 import hashlib
 import io
+import json
 from datetime import datetime, date
 from decimal import Decimal, InvalidOperation
 from app.portfolio.service import fail, Problem
@@ -11,6 +13,13 @@ from app.portfolio.service import fail, Problem
 def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
     if len(content) > 25 * 1024 * 1024:
         fail("file_size", "Bank import limit is 25 MB per file")
+    if filename.lower().endswith((".ofx", ".qfx", ".qbo")):
+        if mapping or sheet:
+            fail(
+                "invalid_mapping",
+                "OFX fields are named by the bank. Omit sheet and column mapping.",
+            )
+        return _portfolio_ofx(content, filename)
     if (
         not isinstance(mapping, dict)
         or not mapping.get("date")
@@ -109,21 +118,36 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
         finally:
             book.close()
     elif filename.lower().endswith(".csv"):
+        if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            try:
+                text = content.decode("utf-16")
+            except UnicodeDecodeError:
+                fail("file_type", "The UTF-16 CSV encoding is incomplete")
+        else:
+            try:
+                text = content.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                try:
+                    text = content.decode("cp1252")
+                except UnicodeDecodeError:
+                    fail("file_type", "Use a UTF-8, UTF-16 or Windows-1252 CSV export")
         if (
             content.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
-            or b"\0" in content
+            or "\0" in text
         ):
             fail("file_type", "The .csv filename must contain a text CSV export")
+        reader = csv.reader(io.StringIO(text, newline=""))
         try:
-            text = content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = content.decode("cp1252")
-        reader = csv.reader(io.StringIO(text))
-        headers = next(reader, [])
+            headers = next(reader, [])
+        except csv.Error:
+            fail("invalid_row", "The CSV header could not be read")
         rows = []
         while True:
             physical_start = reader.line_num + 1
-            row = next(reader, None)
+            try:
+                row = next(reader, None)
+            except csv.Error:
+                fail("invalid_row", f"CSV row {physical_start} could not be read")
             if row is None:
                 break
             if not row:
@@ -142,7 +166,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
     else:
         fail(
             "file_type",
-            "Import CSV, XLSX or BIFF XLS exports; link PDF statements as supporting documents",
+            "Import CSV, XLSX, BIFF XLS, OFX, QFX or QBO exports; link PDF statements as supporting documents",
         )
     header_names = [str(h or "") for h in headers]
     named_headers = [h for h in header_names if h]
@@ -231,4 +255,91 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
         "source_name": filename,
         "source_sha256": hashlib.sha256(content).hexdigest(),
         "rows": result,
+    }
+
+
+def _portfolio_ofx(content, filename):
+    from app.services.ofx_import import UnreadableStatement, read_statement
+
+    try:
+        account, transactions = read_statement(content, portfolio=True)
+    except UnreadableStatement as exc:
+        fail("invalid_statement", exc.user_text)
+    if not transactions:
+        fail("empty_file", "No bank transactions found")
+    if len(transactions) > 20000:
+        fail("row_limit", "Split exports into files of at most 20,000 transactions")
+    rows = []
+    seen = set()
+    for txn in transactions:
+        amount = txn["amount"]
+        cents = int(amount * 100)
+        if (
+            amount != Decimal(cents).scaleb(-2)
+            or abs(cents) > 99999999999999
+            or not cents
+        ):
+            fail(
+                "invalid_amount",
+                "Each OFX movement must be nonzero and exactly representable in USD cents",
+            )
+        ident = txn["fitid"]
+        if not ident or ident in seen:
+            fail(
+                "bank_identity",
+                "Each transaction in one OFX statement needs a unique FITID",
+            )
+        seen.add(ident)
+        description = " · ".join(
+            dict.fromkeys(v for v in (txn["payee"], txn["memo"]) if v)
+        )
+        rows.append(
+            {
+                "date": txn["date"].isoformat(),
+                "amount_cents": cents,
+                "description": description,
+                "reference": txn["check_number"],
+                "external_id": ident,
+            }
+        )
+    return {
+        "source_name": filename,
+        "source_sha256": hashlib.sha256(content).hexdigest(),
+        "statement_account": account,
+        "rows": rows,
+    }
+
+
+def preview_bank_file(
+    path, mapping, date_format, sheet, offset, limit, expected_preview_digest
+):
+    """Read a caller-selected regular file and return one page without opening company books."""
+    if offset < 0 or not 1 <= limit <= 200:
+        fail("page_bounds", "Use a nonnegative offset and a limit of 1 to 200")
+    if not path.is_file():
+        fail("file_type", "Select a regular bank export file")
+    with path.open("rb") as stream:
+        content = stream.read(25 * 1024 * 1024 + 1)
+    packet = parse_bank(content, path.name, mapping, date_format, sheet)
+    # A workbook may contain several sheets with identical bytes and distinct
+    # activity. The same CSV can also be normalized under different mappings.
+    settings = [packet["source_sha256"], path.name, mapping, date_format, sheet]
+    preview_digest = hashlib.sha256(
+        json.dumps(settings, sort_keys=True).encode()
+    ).hexdigest()
+    if (
+        offset or expected_preview_digest is not None
+    ) and preview_digest != expected_preview_digest:
+        fail(
+            "source_changed",
+            "Continue with the first page's preview digest, source file and parsing options",
+        )
+    rows = packet["rows"]
+    return {
+        **packet,
+        "rows": rows[offset : offset + limit],
+        "offset": offset,
+        "preview_digest": preview_digest,
+        "row_count": len(rows),
+        "next_offset": offset + limit if offset + limit < len(rows) else None,
     }

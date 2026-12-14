@@ -1029,3 +1029,49 @@ def test_check_and_rollforward(funded):
         check["statements_checked"] == 1
         and check["exceptions"][0]["difference_cents"] == 100
     )
+
+
+def test_rollforward_page_keeps_query_count_independent_of_row_count(funded):
+    from sqlalchemy import event
+
+    db, entity_id, bank, _, own, _, _, _ = funded
+    equity = control(db, entity_id, "equity")
+    for n in range(12):
+        journal(
+            db,
+            entity_id,
+            "2026-01-02",
+            [ln(bank, 100 + n, fund_id=own), ln(equity, -(100 + n))],
+        )
+    db.flush()
+
+    def page(size):
+        # A new transaction may issue BEGIN once. Count only SELECTs below.
+        sql = []
+
+        def observe(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                sql.append(statement)
+
+        db.expunge_all()
+        event.listen(db.get_bind(), "before_cursor_execute", observe)
+        try:
+            result = fund_rollforward(
+                db, bank, own, date(2026, 1, 1), date(2026, 1, 2), 0, size, None
+            )
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", observe)
+        return result, len(sql)
+
+    one, small_query_count = page(1)
+    all_rows, full_query_count = page(100)
+    assert all_rows["rows"][:1] == one["rows"]
+    assert full_query_count == small_query_count
+    assert all_rows["movement_count"] == 13
+    assert all_rows["closing_cents"] == 11266
+    assert all_rows["rows"][-1]["day_balance"] == {
+        "date": "2026-01-02",
+        "floor_cents": 10000,
+        "opening_cents": 10000,
+        "closing_cents": 11266,
+    }

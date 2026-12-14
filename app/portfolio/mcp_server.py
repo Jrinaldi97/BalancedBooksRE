@@ -204,18 +204,24 @@ async def request(method, path, params=None, body=None):
 
 
 @mcp.tool(annotations=READ)
-async def context() -> dict:
-    """Read entities, properties, banks, review count and operating rules."""
-    return await request("GET", "/context")
+async def context(projection: str = "full") -> dict:
+    """Read company identity, controls and review count. Compact omits directories; full includes entities, properties and banks."""
+    return await request("GET", "/context", params={"projection": projection})
 
 
 @mcp.tool(annotations=READ)
-async def command_schemas(operations: list[str] | None = None) -> dict:
-    """Discover exact supported operation inputs. Never guess a field name."""
+async def command_schemas(
+    operations: list[str] | None = None, names_only: bool = False
+) -> dict:
+    """Discover operation names using names_only, or fetch exact inputs for up to 20 operations."""
     return await request(
         "GET",
         "/commands",
-        params={"operations": ",".join(operations)} if operations is not None else None,
+        params={
+            **({"operations": ",".join(operations)} if operations is not None else {}),
+            **({"names_only": True} if names_only else {}),
+        }
+        or None,
     )
 
 
@@ -441,7 +447,7 @@ async def observation_states(
 
 @mcp.tool(annotations=READ)
 async def request_result(key: str, projection: str = "full") -> dict:
-    """Recover an exact committed command/batch result after a lost response."""
+    """Recover a saved command result. Use status for commit identity only, then compact or full for its effects. Missing means the outcome is unknown."""
     return await request(
         "GET", "/requests", params={"key": key, "projection": projection}
     )
@@ -675,8 +681,13 @@ async def transaction_register(
     after_id: int = 0,
     limit: int = 50,
     expected_book_digest: str | None = None,
+    entity_ids: list[int] | None = None,
+    account_ids: list[int] | None = None,
+    counts_only: bool = False,
 ) -> dict:
-    """Count flags, distinct observations and overlap. Page one row per bank or card transaction."""
+    """Count flags, distinct transactions and overlap. Filter by review entity IDs or observed bank/card account IDs. counts_only returns totals without transaction rows."""
+    if entity_ids == [] or account_ids == []:
+        raise ValueError("Supply one or more scope IDs, or omit the scope filter")
     return await request(
         "GET",
         "/transaction-register",

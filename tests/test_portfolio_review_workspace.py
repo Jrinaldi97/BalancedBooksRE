@@ -444,3 +444,63 @@ def test_receipt_search_spans_history_and_pages_repeated_amounts(portfolio):
     with pytest.raises(Problem) as exc:
         follow(first)
     assert exc.value.code == "stale_export"
+
+
+def test_scoped_register_counts_overlap_and_unlinked(portfolio):
+    db, owner, bank, _, _ = portfolio
+    other = entity(db, "SECOND")
+    oid, review = movement(db, bank, -500)
+    db.add_all(
+        [
+            m.ReviewItem(
+                code="second_issue",
+                detail="Linked",
+                observation_id=oid,
+                entity_id=owner,
+                status="open",
+            ),
+            m.ReviewItem(
+                code="unlinked", detail="No observation", entity_id=owner, status="open"
+            ),
+            m.ReviewItem(
+                code="other", detail="Other entity", entity_id=other, status="open"
+            ),
+        ]
+    )
+    db.flush()
+    codes = [review.code, "second_issue", "unlinked", "other"]
+    totals = register_page(db, codes, "open", 0, 1, None, [owner], counts_only=True)
+    assert totals["flags_without_observation"] == 1
+    assert totals["flags"] == 3
+    assert totals["distinct_transactions"] == totals["multiple_selected_types"] == 1
+    assert "transactions" not in totals
+    by_account = register_page(
+        db, codes, "open", 0, 1, totals["book_digest"], [owner], [bank]
+    )
+    assert by_account["flags_without_observation"] == 0 and by_account["flags"] == 2
+    assert len(by_account["transactions"][0]["selected_flags"]) == 2
+
+
+def test_lightweight_discovery_and_receipt_status(portfolio):
+    from app.portfolio import routes, schemas
+    from app.portfolio.service import digest
+
+    db, *_ = portfolio
+    full = routes.context(db)
+    compact = routes.context(db, "compact")
+    assert compact["connection"] == full["connection"] and "properties" not in compact
+    assert compact["open_review_count"] == full["open_review_count"]
+    assert routes.commands(names_only=True) == {
+        "operations": sorted(schemas.CONTRACTS),
+        "command_schema_digest": digest(routes.commands()),
+    }
+    receipt = db.query(m.RequestRecord).first()
+    status = routes.request_result(receipt.key, "status", db)
+    assert (
+        status["body_digest"] == receipt.digest
+        and status["committed"]
+        and "result" not in status
+    )
+    assert (
+        routes.request_result("missing", "status", db)["execution_state"] == "unknown"
+    )

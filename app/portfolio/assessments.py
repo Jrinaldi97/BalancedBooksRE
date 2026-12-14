@@ -4,7 +4,8 @@ import re
 from datetime import date
 from app.models.transactions import TransactionLine, Transaction
 from app.portfolio import models as m
-from app.portfolio.reports import ledger, read_snapshot
+from app.portfolio.ledger_snapshot import LedgerSnapshot
+from app.portfolio.reports import read_snapshot
 from app.portfolio.service import get, fail, scope, cents, digest
 
 
@@ -48,9 +49,10 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     bank = scope(db, account_id)
     if bank.entity_id != review.entity_id:
         fail("alert_scope", "Alert account does not belong to the reviewed entity")
-    rows = ledger(db, through, account_id=account_id)
+    packet = LedgerSnapshot(db, through, account_id=account_id, adjustments=False)
+    rows = packet.project(through)
     scoped = [r for r in rows if fund_id is None or r["fund_id"] == fund_id]
-    historical_rows = ledger(db, event.date, account_id=account_id)
+    historical_rows = rows if through == event.date else packet.project(event.date)
     historical = sum(
         r["debit_cents"] - r["credit_cents"]
         for r in historical_rows
@@ -58,7 +60,7 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     )
     current = sum(r["debit_cents"] - r["credit_cents"] for r in scoped)
     originals = (
-        db.query(TransactionLine, m.LineScope)
+        db.query(TransactionLine.debit, TransactionLine.credit)
         .join(Transaction, Transaction.id == TransactionLine.transaction_id)
         .join(m.LineScope, m.LineScope.line_id == TransactionLine.id)
         .filter(
@@ -67,9 +69,7 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     )
     if fund_id is not None:
         originals = originals.filter(m.LineScope.fund_id == fund_id)
-    original_balance = sum(
-        cents(line.debit) - cents(line.credit) for line, _ in originals
-    )
+    original_balance = sum(cents(debit) - cents(credit) for debit, credit in originals)
     allocations = sorted(
         {
             r["allocation_event_id"]
@@ -160,26 +160,34 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     return result
 
 
+def _correction_events(db, event_ids):
+    # Long bank histories can exceed SQLite's parameter limit. Keep proof
+    # ordering stable across query plans and batches.
+    ids = sorted(event_ids)
+    for start in range(0, len(ids), 500):
+        yield from (
+            db.query(m.Event)
+            .filter(
+                m.Event.id.in_(ids[start : start + 500]),
+                m.Event.corrects_id.isnot(None),
+            )
+            .order_by(m.Event.id)
+        )
+
+
 def legacy_allocation_candidates(
     db, account_id, fund_id, historical_rows, event, *, fast_path=True
 ):
     """Whole-account deltas cannot be both zero-net and positive."""
-    legacy = []
-    from app.portfolio.observation_state import observation_state
-    from app.portfolio.cash_lineage import normalized_cash
-    from app.portfolio.service import Problem
-
     if fund_id is None and fast_path:
-        return legacy
-    candidates = {r["event_id"] for r in historical_rows}
-    for candidate in db.query(m.Event).filter(
-        m.Event.id.in_(candidates), m.Event.corrects_id.isnot(None)
-    ):
-        obs_id = (candidate.source or {}).get("observation_id")
-        obs = db.get(m.BankObservation, obs_id) if obs_id else None
-        if not obs or obs.account_id != account_id:
-            continue
-        selected = [r for r in historical_rows if r["event_id"] == candidate.id]
+        return []
+    candidates = []
+    observation_ids = set()
+    rows_by_event = {}
+    for row in historical_rows:
+        rows_by_event.setdefault(row["event_id"], []).append(row)
+    for candidate in _correction_events(db, rows_by_event):
+        selected = rows_by_event[candidate.id]
         delta = sum(
             r["debit_cents"] - r["credit_cents"]
             for r in selected
@@ -192,27 +200,58 @@ def legacy_allocation_candidates(
         )
         if fast_path and not transfers_scope:
             continue
-        try:
-            state = observation_state(db, obs.id, event.date)
-            normalized_cash(db, obs, state)
-        except Problem:
+        obs_id = (candidate.source or {}).get("observation_id")
+        obs = db.get(m.BankObservation, obs_id) if obs_id else None
+        if not obs or obs.account_id != account_id:
             continue
+        observation_ids.add(obs.id)
         if transfers_scope:
-            legacy.append(
-                {
-                    "event_id": candidate.id,
-                    "scope_delta_cents": delta,
-                    "replacement_fund_ids": sorted(
-                        {
-                            r["fund_id"]
-                            for r in selected
-                            if r["credit_cents"] > r["debit_cents"]
-                        },
-                        key=repr,
-                    ),
-                }
+            candidates.append(
+                (
+                    obs.id,
+                    {
+                        "event_id": candidate.id,
+                        "scope_delta_cents": delta,
+                        "replacement_fund_ids": sorted(
+                            {
+                                r["fund_id"]
+                                for r in selected
+                                if r["credit_cents"] > r["debit_cents"]
+                            },
+                            key=repr,
+                        ),
+                    },
+                )
             )
-    return legacy
+    supported = _supported_cash_sources(db, sorted(observation_ids), event.date)
+    return [proof for obs_id, proof in candidates if obs_id in supported]
+
+
+def _supported_cash_sources(db, observation_ids, cutoff):
+    """Share the existing dated lineage validator across bounded batches."""
+    from app.portfolio.observation_state import observation_states
+    from app.portfolio.service import Problem
+
+    supported = set()
+    for start in range(0, len(observation_ids), 200):
+        batch = observation_ids[start : start + 200]
+        try:
+            states = observation_states(db, batch, cutoff)
+        except Problem:
+            # An invalid source may block assembly of an entire batch. Preserve
+            # the original per-source behavior for independently valid siblings.
+            states = []
+            for ident in batch:
+                try:
+                    states.extend(observation_states(db, [ident], cutoff))
+                except Problem:
+                    continue
+        supported.update(
+            s["observation"]["id"]
+            for s in states
+            if s.get("cash_lineage", {}).get("supported")
+        )
+    return supported
 
 
 def resolve_historical(db, data, actor):
