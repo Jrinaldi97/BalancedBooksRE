@@ -643,7 +643,17 @@ class ValidateExistingCorrectionInput(Input):
 CONTRACTS["validate_existing_correction"] = ValidateExistingCorrectionInput
 
 
+class RestorationComponent(Input):
+    line_id: Id
+    amount_cents: Cents = Field(gt=0)
+    property_id: Id | None = None
+
+
 class HistoricalShortageResolution(Input):
+    restoration_component: RestorationComponent | None = None
+    preserved_shortage_review_ids: list[Id] = Field(
+        default_factory=list, max_length=100
+    )
     review_id: Id
     expected_assessment_digest: str = Field(
         min_length=1,
@@ -665,6 +675,17 @@ class HistoricalShortageResolution(Input):
 
     @model_validator(mode="after")
     def correction_variant(self):
+        if self.restoration_component and self.reason != "supported_restoration":
+            raise ValueError("A split component requires supported_restoration")
+        ids = self.preserved_shortage_review_ids
+        if ids and (
+            self.reason != "source_allocation_corrected" or len(ids) != len(set(ids))
+        ):
+            raise ValueError(
+                "Use distinct preserved shortages with a single allocation correction"
+            )
+        if not self.evidence.strip() or not self.coverage_evidence.strip():
+            raise ValueError("Document both the source and reconciliation coverage")
         if self.reason == "source_allocation_set_corrected":
             if self.corrective_event_id is not None or not self.corrective_event_ids:
                 raise ValueError(
@@ -1033,3 +1054,114 @@ class ProcessorBreakdown(Input):
 
 
 CONTRACTS["record_processor_batch"] = ProcessorBreakdown
+
+
+class FundingResponsibility(OutgoingFundingResolution):
+    """Resolve documented responsibility only. Do not attribute unsupported cash."""
+
+    evidence_policy_id: Id
+    open_shortage_review_id: Id
+    components: list[FundingComponent] = Field(min_length=1, max_length=1)
+
+
+CONTRACTS["record_funding_responsibility"] = FundingResponsibility
+
+
+PayeeText = Annotated[str, Field(min_length=1, max_length=250, pattern=r"\S")]
+PayeeEvidence = Annotated[str, Field(min_length=1, max_length=2000, pattern=r"\S")]
+
+
+class ContactPerson(Input):
+    name: PayeeText
+    role: PayeeText | None = None
+    email: PayeeText | None = None
+    phone: PayeeText | None = None
+    mobile: PayeeText | None = None
+    primary: bool = False
+    active: bool = True
+
+
+class PayeeContact(Input):
+    contacts: list[ContactPerson] | None = Field(default=None, max_length=50)
+
+    @model_validator(mode="after")
+    def one_primary(self):
+        primary = [c for c in self.contacts or [] if c.primary]
+        if len(primary) > 1 or (primary and not primary[0].active):
+            raise ValueError("Choose at most one active primary contact")
+        return self
+
+    address_line_1: PayeeText | None = None
+    address_line_2: PayeeText | None = None
+    city: PayeeText | None = None
+    region: PayeeText | None = None
+    postal_code: PayeeText | None = None
+    country: PayeeText | None = None
+    email: PayeeText | None = None
+    phone: PayeeText | None = None
+    contact_name: PayeeText | None = None
+    jurisdiction: PayeeText | None = None
+    registration_id: PayeeText | None = None
+
+
+class CreatePayee(Input):
+    code: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    display_name: PayeeText
+    kind: Literal["person", "entity", "unknown"]
+    legal_name: PayeeText | None = None
+    party_id: Id | None = None
+    contact: PayeeContact = Field(default_factory=PayeeContact)
+    evidence: PayeeEvidence
+
+
+class UpdatePayee(Input):
+    payee_id: Id
+    expected_revision: Id
+    display_name: PayeeText | None = None
+    kind: Literal["person", "entity", "unknown"] | None = None
+    legal_name: PayeeText | None = None
+    contact: PayeeContact | None = None
+    evidence: PayeeEvidence
+
+    @model_validator(mode="after")
+    def require_patch(self):
+        for field in ("display_name", "kind", "contact"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError("Use a nonempty name, kind or contact patch")
+        return self
+
+
+class AssignPayee(Input):
+    observation_id: Id
+    expected_payee_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payee_id: Id | None = Field(
+        description="Confirmed counterparty ID. Explicit null retracts a mistaken identification."
+    )
+    expected_profile_revision: Id | None = None
+    evidence: PayeeEvidence
+
+    @model_validator(mode="after")
+    def target(self):
+        if (self.payee_id is None) != (self.expected_profile_revision is None):
+            raise ValueError(
+                "Include the current target profile revision only when assigning a payee"
+            )
+        return self
+
+
+CONTRACTS.update(
+    create_payee=CreatePayee, update_payee=UpdatePayee, assign_payee=AssignPayee
+)
+
+
+class PayeeBatch(Input):
+    assignments: list[AssignPayee] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def one_per_observation(self):
+        if len({a.observation_id for a in self.assignments}) != len(self.assignments):
+            raise ValueError("An observation may appear only once")
+        return self
+
+
+CONTRACTS["assign_payees"] = PayeeBatch

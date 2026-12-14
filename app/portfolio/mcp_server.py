@@ -157,6 +157,13 @@ async def request(method, path, params=None, body=None):
                             "ok": False,
                             "status": response.status,
                             "detail": result.get("detail", "Request refused"),
+                            **(
+                                {
+                                    "hint": "Local credentials are company-specific. Check the selected company file and reconnect."
+                                }
+                                if response.status == 401
+                                else {}
+                            ),
                         }
                     )
                 )
@@ -804,6 +811,80 @@ async def document_state(document_id: int, verify_local: bool = False) -> dict:
         "GET",
         "/document-state",
         params={"document_id": document_id, "verify_local": verify_local},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def payee_register(
+    after_id: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+    payee_id: int | None = None,
+    account_id: int | None = None,
+    entity_id: int | None = None,
+    status: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    observation_id: int | None = None,
+    counts_only: bool = False,
+    direction: str | None = None,
+    search: str | None = None,
+) -> dict:
+    """Actual bank/card legs, including unflagged activity. Filter by to/from, statement text, dates or confirmed/linked_transfer/unresolved. Statement names are unconfirmed. Supply observation_id for assignment history."""
+    return await request(
+        "GET",
+        "/payee-register",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def payee_directory(
+    after_id: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+    payee_id: int | None = None,
+    search: str | None = None,
+) -> dict:
+    """Find payees by name or code. Supply payee_id for contact details and masked tax information. Never submit full tax IDs through chat."""
+    return await request(
+        "GET",
+        "/payee-directory",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def bank_accounts(
+    entity_id: int | None = None,
+    after_id: int = 0,
+    limit: int = 100,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Page bank balances, card liabilities, last reconciliation or coverage dates and counts of directly linked open flags by holder."""
+    return await request(
+        "GET",
+        "/bank-accounts",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def payee_summary(
+    entity_id: int | None = None,
+    account_id: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    status: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Count and total money to/from each payee by account holder. Unresolved statement labels are leads, never confirmed identities. Page largest counts first."""
+    return await request(
+        "GET",
+        "/payee-summary",
+        params={k: v for k, v in locals().items() if v is not None},
     )
 
 

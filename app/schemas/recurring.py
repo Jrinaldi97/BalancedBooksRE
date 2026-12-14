@@ -2,7 +2,12 @@ from datetime import date
 from typing import Optional
 from pydantic import BaseModel, field_validator, model_validator
 
-from app.schemas.common import StrictModel, TaxRateFloat, validate_non_negative_line
+from app.schemas.common import (
+    CountOut,
+    StrictModel,
+    TaxRateFloat,
+    validate_non_negative_line,
+)
 
 
 class RecurringLineCreate(StrictModel):
@@ -76,6 +81,6 @@ class RecurringResponse(BaseModel):
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None
-    invoices_created: int = 0
+    invoices_created: CountOut = 0
     lines: list[RecurringLineResponse] = []
     model_config = {"from_attributes": True}

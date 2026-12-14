@@ -124,6 +124,7 @@ from app.routes import reseller_permits as reseller_permits_routes
 
 # Tier 2: Receipt / document intake — local OCR (docs/design/receipt-intake.md)
 from app.routes import ocr as ocr_routes
+from app.services.restore_guard import RestoreMiddleware
 from app.services.auth import get_session_secret
 from app.services.auth import (
     signed_in_before_this_start as _signed_in_before_this_start,
@@ -990,10 +991,11 @@ class ActingUserContextMiddleware:
             _acting_username.reset(token)
 
 
-# Middleware order, inner to outer: gzip, auth, actor, session, headers, CORS, HTTPS.
+# Middleware order, inner to outer: gzip, auth, actor, restore, session, headers, CORS, HTTPS.
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 app.add_middleware(BaseHTTPMiddleware, dispatch=require_session)
 app.add_middleware(ActingUserContextMiddleware)
+app.add_middleware(RestoreMiddleware)
 
 # Added AFTER require_session so SessionMiddleware becomes the outer
 # layer (Starlette: last added = outermost). That way request.session

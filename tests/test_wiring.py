@@ -291,6 +291,11 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("POST", "/api/portfolio/operations/cancel"),
     ("GET", "/api/portfolio/owner-custody-state/{item_id}"),
     ("GET", "/api/portfolio/storage-diagnostics"),
+    # Native Codex tools for payees and account-level controls.
+    ("GET", "/api/portfolio/payee-register"),
+    ("GET", "/api/portfolio/payee-directory"),
+    ("GET", "/api/portfolio/payee-summary"),
+    ("GET", "/api/portfolio/bank-accounts"),
     ("GET", "/api/portfolio/cards/{card_id}/state"),
     # Compatibility alias for existing exact-key recovery clients.
     ("GET", "/api/portfolio/requests/{key:path}"),

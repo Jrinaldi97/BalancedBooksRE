@@ -32,6 +32,9 @@ def _make_books(path, company, value, revision=None):
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("CREATE TABLE settings (key TEXT, value TEXT)")
         conn.execute("INSERT INTO settings VALUES ('company_name', ?)", (company,))
+        # Minimum company shape verified before restoring a SQLite file.
+        for table in ("accounts", "users", "transactions", "transaction_lines"):
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
         conn.execute("CREATE TABLE t (v TEXT)")
         conn.execute("INSERT INTO t VALUES (?)", (value,))
         if revision:
@@ -167,6 +170,10 @@ def test_restore_takes_a_safety_backup_first(books, client):
     assert _value(books.live) == "original"
     # the books as they were are one restore away, and listed as such
     assert _value(books.backups / safety) == "changed since"
+    assert not client.get("/api/auth/status").json()["authenticated"]
+    assert client.post(
+        "/api/auth/login", json={"password": "test-password-123"}
+    ).is_success
     assert _listed(client)[safety]["backup_type"] == "pre-restore"
 
 

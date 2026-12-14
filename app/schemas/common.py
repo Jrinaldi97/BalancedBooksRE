@@ -224,7 +224,18 @@ def _tax_rate_json(value) -> str:
     return format(rate.normalize(), "f")
 
 
-# A document's tax rate in a response.
+def _empty_is_zero(value):
+    """A legacy NULL reads as zero on a document response (#1366).
+
+    Strict request fields and the original stored value are unchanged.
+    """
+    return 0 if value is None else value
+
+
 TaxRateOut = Annotated[
-    Decimal, PlainSerializer(_tax_rate_json, return_type=str, when_used="json")
+    Decimal,
+    BeforeValidator(_empty_is_zero),
+    PlainSerializer(_tax_rate_json, return_type=str, when_used="json"),
 ]
+AmountOut = Annotated[Decimal, BeforeValidator(_empty_is_zero)]
+CountOut = Annotated[int, BeforeValidator(_empty_is_zero)]

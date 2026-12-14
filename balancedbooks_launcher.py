@@ -160,7 +160,7 @@ def _prepare_locked(data_dir, filename):
         FORCE_HTTPS="false",
         APP_HOST="127.0.0.1",
         SLOWBOOKS_DESKTOP="1",
-        APP_VERSION="2.32.0",
+        APP_VERSION="2.33.0",
     )
     from dotenv import load_dotenv
 
@@ -365,7 +365,21 @@ def main():
     parser.add_argument(
         "--expected-preview-digest", help="First page's preview digest for continuation"
     )
+    parser.add_argument(
+        "--payee-tax-id",
+        choices=("set", "show", "clear"),
+        help="Manage an encrypted US tax ID in a private terminal",
+    )
+    parser.add_argument("--payee-id", type=int)
     args = parser.parse_args()
+    if args.payee_tax_id and (
+        args.mcp
+        or args.no_window
+        or args.export_reviews
+        or args.preview_bank_file
+        or not args.company_file
+    ):
+        parser.error("Use --payee-tax-id separately with --company-file and --payee-id")
     if args.preview_bank_file is not None:
         os.environ["DATABASE_URL"] = "sqlite://"
         from app.portfolio.imports import preview_bank_file
@@ -388,6 +402,15 @@ def main():
     args.data_dir = args.data_dir.resolve()
     filename = args.company_file or selected_company(args.data_dir)
     database, token_path, default_port = company_paths(args.data_dir, filename)
+    if args.payee_tax_id:
+        os.environ["DATABASE_URL"] = "sqlite://"
+        from app.portfolio.payee_tax import terminal
+
+        try:
+            terminal(database, args.payee_id, args.payee_tax_id)
+        except (ValueError, EOFError, KeyboardInterrupt) as exc:
+            parser.exit(2, f"{exc}\n")
+        return 0
     if args.export_reviews:
         from sqlalchemy import create_engine
         from sqlalchemy.orm import Session

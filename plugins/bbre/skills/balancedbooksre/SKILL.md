@@ -26,3 +26,15 @@ Use the installed Mac executable's read-only `--preview-bank-file PATH` for a su
 ## Authorized changes
 
 Discover operation names with `command_schemas(names_only=True)`, then request exact inputs with `command_schemas(operations=[...])`. Supply a stable request key and bind writes to the current company session and schema digest using `expected_connection`. If a change needs a preview, verify its effects, then commit the saved proposal using its ID and digest. Recheck the affected records. [Recover operations and verify a run](references/operations.md)
+
+## Counterparties and account overview
+
+Use `bank_accounts` for bank cash, card liabilities, last statement or coverage dates and linked open counts by holder. Use `payee_register` for actual bank and card activity, including observations without reviews. Use `payee_summary` for money to and from each payee by holder. Both transfer legs count. Search `payee_directory` before creating a profile, then request its ID for contact and masked tax details. Pass the returned book digest with each page.
+
+A payee is the recipient on a withdrawal or charge and the sender on a deposit or refund. Separate confirmed assignments, reciprocal transfer holders and unresolved statement labels. Do not infer a legal name from a description or an ATM location. A reimbursement debtor, ultimate beneficiary or account holder can differ from the actual counterparty.
+
+Read schemas for `create_payee`, `update_payee`, `assign_payee` or `assign_payees`. A profile update uses expected_revision. Omitted fields are preserved and a supplied contacts list replaces the entire list. Assignments require evidence, expected_payee_digest and the target expected_profile_revision. Review each source before using the atomic batch of up to 200. A null payee ID retracts an assignment. Verify the register after committing. Keep full tax numbers and passphrases out of chat, API calls, logs and exports. Use the installed executable's interactive `--company-file FILE --payee-id ID --payee-tax-id set` in a private terminal for encrypted US identifiers.
+
+## Software limitations
+
+Read the original flag history before choosing a workflow. Use the original receipt event and an exact restoration_component for a split receipt. A same-day correction may preserve a separate improved fund's open shortage via preserved_shortage_review_ids. The record_funding_responsibility command documents policy-backed responsibility only and keeps a separate continuous shortage open. It cannot certify cash availability or move cash. Reopen the review and use guarded outgoing funding after independently proving availability.

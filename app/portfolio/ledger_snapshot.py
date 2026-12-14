@@ -2,10 +2,19 @@
 
 from collections import defaultdict
 from copy import deepcopy
+from functools import cached_property
+from sqlalchemy import select
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
 from app.portfolio.service import cents, get
+
+
+def _latest(history, through):
+    for revision in reversed(history):
+        if revision[0] <= through:
+            return revision
+    return None
 
 
 class LedgerSnapshot:
@@ -26,7 +35,8 @@ class LedgerSnapshot:
         event_ids=None,
         entity_ids=None,
         account_id=None,
-        adjustments=True
+        candidate_property_id=None,
+        adjustments=True,
     ):
         query = (
             db.query(
@@ -64,6 +74,17 @@ class LedgerSnapshot:
             query = query.filter(m.JournalScope.entity_id.in_(entity_ids))
         if account_id:
             query = query.filter(Account.id == account_id)
+        if candidate_property_id is not None:
+            # Never filter by the original dimension alone. An allocation can
+            # move a line into or out of the property, even multiple times.
+            # project() still checks each final component at its own cutoff.
+            initial = select(m.LineScope.line_id).where(
+                m.LineScope.property_id == candidate_property_id
+            )
+            revised = select(m.LineAllocation.line_id).where(
+                m.LineAllocation.date <= through
+            )
+            query = query.filter(TransactionLine.id.in_(initial.union_all(revised)))
         scoped_lines = query.with_entities(TransactionLine.id)
         self.classifications = defaultdict(list)
         for row in (
@@ -104,35 +125,54 @@ class LedgerSnapshot:
                 (row.date, row.event_id, row.components)
             )
         self.rows = []
-        for row in query.order_by(
+        # Unpack the fixed projection once per row. SQLAlchemy named
+        # access for every dimension dominates large statement scans.
+        for (
+            line_id,
+            debit,
+            credit,
+            date,
+            source_type,
+            event_id,
+            entity_id,
+            unit_id,
+            property_id,
+            fund_id,
+            counterparty_id,
+            item,
+            cash_flow,
+            role,
+            posted_account_id,
+            name,
+            account_type,
+        ) in query.order_by(
             Transaction.date, Transaction.id, TransactionLine.id
-        ).yield_per(256):
+        ).yield_per(
+            256
+        ):
             self.rows.append(
                 {
-                    "line_id": row.line_id,
-                    "classification_event_id": row.event_id,
-                    "event_id": row.event_id,
-                    "entity_id": row.entity_id,
-                    "date": row.date.isoformat(),
-                    "account_id": row.account_id,
-                    "name": row.name,
-                    "type": row.account_type.value,
-                    "role": row.role,
-                    "cash_flow": row.cash_flow,
-                    "debit_cents": cents(row.debit),
-                    "credit_cents": cents(row.credit),
-                    "unit_id": row.unit_id,
-                    "property_id": row.property_id,
-                    "fund_id": row.fund_id,
-                    "counterparty_id": row.counterparty_id,
-                    "item": row.item,
-                    "opening": row.source_type == "re_opening",
+                    "line_id": line_id,
+                    "classification_event_id": event_id,
+                    "event_id": event_id,
+                    "entity_id": entity_id,
+                    "date": date.isoformat(),
+                    "account_id": posted_account_id,
+                    "name": name,
+                    "type": account_type.value,
+                    "role": role,
+                    "cash_flow": cash_flow,
+                    "debit_cents": cents(debit),
+                    "credit_cents": cents(credit),
+                    "unit_id": unit_id,
+                    "property_id": property_id,
+                    "fund_id": fund_id,
+                    "counterparty_id": counterparty_id,
+                    "item": item,
+                    "opening": source_type == "re_opening",
                     "virtual": False,
                 }
             )
-        self.rows_by_event = defaultdict(list)
-        for ordinal, row in enumerate(self.rows):
-            self.rows_by_event[row["event_id"]].append((ordinal, row))
         self.adjustments = []
         if adjustments:
             query = db.query(m.BasisAdjustment).filter(
@@ -184,6 +224,15 @@ class LedgerSnapshot:
                         }
                     )
 
+    @cached_property
+    def rows_by_event(self):
+        # Broad statement and fund queries never select an event subset.
+        # Build this secondary index only on demand for lineage packets.
+        index = defaultdict(list)
+        for ordinal, row in enumerate(self.rows):
+            index[row["event_id"]].append((ordinal, row))
+        return index
+
     def project_bases(self, through, *, event_ids=None):
         accrual = self.project(through, event_ids=event_ids)
         selected = set(event_ids) if event_ids is not None else None
@@ -209,7 +258,9 @@ class LedgerSnapshot:
             else [
                 row
                 for _, row in sorted(
-                    pair for ident in selected for pair in self.rows_by_event[ident]
+                    pair
+                    for ident in selected
+                    for pair in self.rows_by_event.get(ident, ())
                 )
             ]
         )
@@ -218,15 +269,22 @@ class LedgerSnapshot:
                 selected is not None and original["event_id"] not in selected
             ):
                 continue
+            # Avoid creating empty history lists for every unmodified line.
+            # Each source list is ordered by effective date, then revision ID.
+            line_id = original["line_id"]
+            allocations = self.allocations.get(line_id)
+            allocation = _latest(allocations, through) if allocations else None
+            if (
+                not allocation
+                and property_id is not None
+                and original["property_id"] != property_id
+            ):
+                continue
             row = dict(original)
-            classifications = [
-                x for x in self.classifications[row["line_id"]] if x[0] <= through
-            ]
-            classification = classifications[-1] if classifications else None
-            allocations = [
-                x for x in self.allocations[row["line_id"]] if x[0] <= through
-            ]
-            allocation = allocations[-1] if allocations else None
+            classifications = self.classifications.get(line_id)
+            classification = (
+                _latest(classifications, through) if classifications else None
+            )
             if classification:
                 row.update(
                     classification_event_id=classification[1],
@@ -255,7 +313,8 @@ class LedgerSnapshot:
                     for component in allocation[2]
                 ]
             else:
-                components = [row]
+                result.append(row)
+                continue
             result.extend(
                 component
                 for component in components

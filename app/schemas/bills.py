@@ -6,6 +6,7 @@ from pydantic import BaseModel, field_validator, model_validator
 from app.schemas.common import (
     StrictModel,
     TaxRateFloat,
+    AmountOut,
     TaxRateOut,
     validate_non_negative_line,
 )
@@ -103,12 +104,12 @@ class BillResponse(BaseModel):
     due_date: Optional[dt_date] = None
     terms: Optional[str] = None
     ref_number: Optional[str] = None
-    subtotal: Decimal = Decimal("0")
+    subtotal: AmountOut = Decimal("0")
     tax_rate: TaxRateOut = Decimal("0")
-    tax_amount: Decimal = Decimal("0")
-    total: Decimal = Decimal("0")
-    amount_paid: Decimal = Decimal("0")
-    balance_due: Decimal = Decimal("0")
+    tax_amount: AmountOut = Decimal("0")
+    total: AmountOut = Decimal("0")
+    amount_paid: AmountOut = Decimal("0")
+    balance_due: AmountOut = Decimal("0")
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None

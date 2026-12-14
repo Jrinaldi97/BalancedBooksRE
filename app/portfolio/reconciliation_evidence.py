@@ -1,5 +1,6 @@
 """Audited reconciliation coverage and append-only reviewed supersession."""
 
+from bisect import bisect_left, bisect_right
 from datetime import timedelta
 from app.portfolio import models as m
 from app.portfolio.reports import ledger, read_snapshot
@@ -63,12 +64,16 @@ def supported_opening(db, bank, start):
         opening_events = {
             e.id for e in db.query(m.Event).filter_by(kind="opening", date=start)
         }
-        opening += sum(
-            r["debit_cents"] - r["credit_cents"]
-            for r in ledger(
-                db, start, account_id=bank.account_id, event_ids=list(opening_events)
+        if opening_events:
+            opening += sum(
+                r["debit_cents"] - r["credit_cents"]
+                for r in ledger(
+                    db,
+                    start,
+                    account_id=bank.account_id,
+                    event_ids=list(opening_events),
+                )
             )
-        )
     return opening
 
 
@@ -116,7 +121,7 @@ def coverage_snapshot(db, bank, through):
     rows = active_reconciliations(db, bank.account_id, through)
     ids = {
         r.id
-        for r in db.query(m.Reconciliation).filter(
+        for r in db.query(m.Reconciliation.id).filter(
             m.Reconciliation.account_id == bank.account_id,
             m.Reconciliation.end <= through,
         )
@@ -142,15 +147,62 @@ def coverage_snapshot(db, bank, through):
     }
 
 
+def _statement_window(db, account_id, through):
+    """Each physical journal and nonduplicate observation enters once.
+
+    A balance is based on the physical lines even if a dimension was
+    reallocated. A statement interval still compares its exact observation
+    set, independently of the end-of-day balances.
+    """
+    from app.models.transactions import Transaction, TransactionLine
+    from app.portfolio.service import cents
+
+    dates, totals = [], [0]
+    movements = (
+        db.query(Transaction.date, TransactionLine.debit, TransactionLine.credit)
+        .select_from(TransactionLine)
+        .join(Transaction, Transaction.id == TransactionLine.transaction_id)
+        .join(m.JournalScope, m.JournalScope.transaction_id == Transaction.id)
+        .filter(TransactionLine.account_id == account_id, Transaction.date <= through)
+        .order_by(Transaction.date)
+        .yield_per(512)
+    )
+    for day, debit, credit in movements:
+        if not dates or dates[-1] != day:
+            dates.append(day)
+            totals.append(totals[-1])
+        totals[-1] += cents(debit) - cents(credit)
+    obs = m.BankObservation
+    inventory = (
+        db.query(obs.id, obs.date, obs.event_id, obs.amount_cents, obs.status)
+        .filter(
+            obs.account_id == account_id, obs.date <= through, obs.status != "duplicate"
+        )
+        .order_by(obs.date, obs.id)
+        .all()
+    )
+    observed = [o.date for o in inventory]
+
+    def closing(day):
+        return totals[bisect_right(dates, day)]
+
+    def activity(start, end):
+        return inventory[bisect_left(observed, start) : bisect_right(observed, end)]
+
+    return closing, activity
+
+
 def validate_coverage(db, bank, through):
-    from app.portfolio.service import balance, fail
+    from app.portfolio.service import fail
 
     if not bank.coverage_start or bank.coverage_start > through:
         fail("incomplete_coverage", "A supported opening cutoff is required")
     covered = bank.coverage_start - timedelta(days=1)
     used = []
     equivalent = {}
-    for row in active_reconciliations(db, bank.account_id, through):
+    rows = active_reconciliations(db, bank.account_id, through)
+    closing, activity = _statement_window(db, bank.account_id, through)
+    for row in rows:
         signature = (
             row.opening_cents,
             row.ending_cents,
@@ -166,27 +218,32 @@ def validate_coverage(db, bank, through):
         if row.start > covered + timedelta(days=1) or row.end <= covered:
             continue
         if (
-            balance(db, bank.account_id, row.end) != row.ending_cents
+            closing(row.end) != row.ending_cents
             or (row.result or {}).get("difference_cents") != 0
         ):
             fail(
                 "bank_reconciliation_difference",
                 f"Reconciliation {row.id} no longer agrees with bank books",
             )
-        inventory = observation_inventory(db, bank.account_id, row.start, row.end)
+        inventory = activity(row.start, row.end)
         if (
-            any(not o["event_id"] for o in inventory)
-            or {o["id"] for o in inventory}
-            != set(row.result.get("observation_ids", []))
+            any(not o.event_id or o.status != "posted" for o in inventory)
+            or {o.id for o in inventory} != set(row.result.get("observation_ids", []))
             or len(row.result.get("observation_ids", [])) != len(inventory)
             or row.ending_cents - row.opening_cents
-            != sum(o["amount_cents"] for o in inventory)
+            != sum(o.amount_cents for o in inventory)
         ):
             fail(
                 "stale_reconciliation",
                 f"Reconciliation {row.id} does not cover the current observations",
             )
-        if supported_opening(db, bank, row.start) != row.opening_cents:
+        # The first supported day can include a separate opening journal.
+        opening = (
+            supported_opening(db, bank, row.start)
+            if row.start == bank.coverage_start
+            else closing(row.start - timedelta(days=1))
+        )
+        if opening != row.opening_cents:
             fail(
                 "unsupported_opening",
                 f"Reconciliation {row.id} opening is not supported by bank books",

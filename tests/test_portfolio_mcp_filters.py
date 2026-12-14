@@ -45,6 +45,10 @@ from app.portfolio import mcp_server
         ("cancel_operation", {"key": "a?/#"}, "POST", "/operations/cancel"),
         ("owner_custody_state", {"item_id": 7}, "GET", "/owner-custody-state/7"),
         ("storage_diagnostics", {}, "GET", "/storage-diagnostics"),
+        ("payee_register", {"payee_id": 1}, "GET", "/payee-register"),
+        ("payee_summary", {"account_id": 3}, "GET", "/payee-summary"),
+        ("payee_directory", {"search": "Tools"}, "GET", "/payee-directory"),
+        ("bank_accounts", {"entity_id": 1}, "GET", "/bank-accounts"),
         ("card_state", {"card_id": 9, "as_of": "2026-01-31"}, "GET", "/cards/9/state"),
     ],
 )

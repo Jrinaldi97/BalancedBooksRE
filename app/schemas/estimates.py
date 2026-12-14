@@ -8,6 +8,7 @@ from app.models.estimates import EstimateStatus
 from app.schemas.common import (
     StrictModel,
     TaxRate,
+    AmountOut,
     TaxRateOut,
     validate_non_negative_line,
 )
@@ -87,10 +88,10 @@ class EstimateResponse(BaseModel):
     status: EstimateStatus
     date: dt_date
     expiration_date: Optional[dt_date]
-    subtotal: Decimal
+    subtotal: AmountOut
     tax_rate: TaxRateOut
-    tax_amount: Decimal
-    total: Decimal
+    tax_amount: AmountOut
+    total: AmountOut
     notes: Optional[str]
     class_id: Optional[int] = None
     job_id: Optional[int] = None

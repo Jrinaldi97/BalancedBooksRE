@@ -10,6 +10,11 @@ from app.portfolio.service import get, fail, scope, cents, digest
 
 
 def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
+    return _assess(db, review_id, through, corrective_event_ids)[0]
+
+
+def _assess(db, review_id, through, corrective_event_ids):
+    """Reuse the same immutable account snapshot for the subsequent proof."""
     read_snapshot(db)
     from app.portfolio.shortage_allocations import (
         canonical_event_ids,
@@ -43,11 +48,18 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
             "classification": "unknown_alert_scope",
             "read_only": True,
             "reason": "Original alert scope cannot be identified without guessing",
-        }
+        }, None
     account_id = int(match[1])
     fund_id = int(match[2]) if match[2] else None
     bank = scope(db, account_id)
-    if bank.entity_id != review.entity_id:
+    if (
+        bank.role != "bank"
+        or bank.entity_id != review.entity_id
+        or (
+            fund_id is not None
+            and get(db, m.Fund, fund_id).holder_entity_id != bank.entity_id
+        )
+    ):
         fail("alert_scope", "Alert account does not belong to the reviewed entity")
     packet = LedgerSnapshot(db, through, account_id=account_id, adjustments=False)
     rows = packet.project(through)
@@ -99,6 +111,8 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
         {
             "line_id": r["line_id"],
             "event_id": r["event_id"],
+            "property_id": r["property_id"],
+            "allocation_event_id": r.get("allocation_event_id"),
             "date": r["date"],
             "amount_cents": r["debit_cents"] - r["credit_cents"],
         }
@@ -108,6 +122,7 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     result = {
         "review_id": review.id,
         "review_status": review.status,
+        "review_code": review.code,
         "original_event_id": event.id,
         "account_id": account_id,
         "fund_id": fund_id,
@@ -135,7 +150,35 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     candidate_ids = sorted(
         set(allocations) | {c["event_id"] for c in legacy} | set(selected or [])
     )
-    result["allocation_evidence"] = allocation_evidence(db, candidate_ids, through)
+    # A new allocation can preserve the closing amount while changing which
+    # receipt component restores the fund. Bind the complete dated snapshot.
+    result["ledger_digest"] = digest(rows)
+    result["allocation_evidence"] = allocation_evidence(
+        db,
+        candidate_ids,
+        through,
+        assessed={
+            account_id: (result["ledger_digest"], result["reconciliation_coverage"])
+        },
+    )
+    result["related_open_shortages"] = [
+        dict(review_id=r.id, event_id=r.event_id, detail=r.detail)
+        for r in db.query(m.ReviewItem.id, m.ReviewItem.event_id, m.ReviewItem.detail)
+        .filter(
+            m.ReviewItem.event_id.in_(
+                [
+                    a["event_id"]
+                    for a in result["allocation_evidence"]["allocations"]
+                    if a["date"] == event.date.isoformat()
+                ]
+            ),
+            m.ReviewItem.entity_id == review.entity_id,
+            m.ReviewItem.id != review.id,
+            m.ReviewItem.status == "open",
+            m.ReviewItem.code == "actual_shortage",
+        )
+        .order_by(m.ReviewItem.id)
+    ]
     if selected is not None:
         result["corrective_event_ids"] = selected
     result["resolution_contract"] = {
@@ -154,10 +197,12 @@ def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
         "event_field": (
             "corrective_event_ids" if selected is not None else "corrective_event_id"
         ),
+        "split_receipt": "For a split receipt select the original event and supply restoration_component with exact effective line_id, amount_cents and property_id. Only that fund component counts.",
+        "independent_shortage": "For a single same-day allocation, preserved_shortage_review_ids must identify each separate open deficit on that correction. No deficit may be worsened.",
         "coverage_instruction": "Use a cutoff covered by actual reconciliations; no coverage is inferred beyond their endpoint.",
     }
     result["assessment_digest"] = digest(result)
-    return result
+    return result, packet
 
 
 def _correction_events(db, event_ids):
@@ -261,7 +306,7 @@ def resolve_historical(db, data, actor):
     from app.portfolio.shortage_allocations import validate_allocations
     from app.portfolio.shortage_lineage import restoration_receipt
 
-    assessment = shortage_assessment(
+    assessment, packet = _assess(
         db, data.review_id, data.as_of, data.corrective_event_ids
     )
     if assessment.get("assessment_digest") != data.expected_assessment_digest:
@@ -284,7 +329,11 @@ def resolve_historical(db, data, actor):
         "source_allocation_set_corrected",
     }:
         proof["allocation_causal_proof"] = validate_allocations(
-            db, assessment, selected_ids
+            db,
+            assessment,
+            selected_ids,
+            data.preserved_shortage_review_ids,
+            packet=packet,
         )
     elif data.reason == "import_order_artifact":
         if (
@@ -305,7 +354,7 @@ def resolve_historical(db, data, actor):
             )
     else:
         proof["restoration_receipt"] = restoration_receipt(
-            db, assessment, corrections[0]
+            db, assessment, corrections[0], data.restoration_component, packet=packet
         )
     review.status = "resolved"
     # A combined proof has no invented single corrective journal.

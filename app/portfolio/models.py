@@ -15,6 +15,7 @@ from sqlalchemy import (
     func,
 )
 from app.database import Base
+from app.portfolio.proof_storage import ProposalJSON
 
 
 class Entity(Base):
@@ -200,8 +201,8 @@ class Proposal(Base):
     request = Column(JSON, nullable=False)
     digest = Column(String(64), nullable=False)
     revisions = Column(JSON, nullable=False)
-    preview = Column(JSON, nullable=False)
-    committed_result = Column(JSON)
+    preview = Column(JSON().with_variant(ProposalJSON(), "sqlite"), nullable=False)
+    committed_result = Column(JSON().with_variant(ProposalJSON(), "sqlite"))
 
 
 class BasisAdjustment(Base):
@@ -438,4 +439,57 @@ class ResearchRecord(Base):
     amount_cents = Column(Integer)
     payload = Column(JSON, nullable=False)
     actor = Column(String(200), nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class Payee(Base):
+    """A stable identity, independent of accounting parties and GL lines."""
+
+    __tablename__ = "re_payees"
+    id = Column(Integer, primary_key=True)
+    code = Column(String(80), nullable=False, unique=True)
+    party_id = Column(Integer, ForeignKey("re_parties.id"), unique=True)
+    entity_id = Column(Integer, ForeignKey("re_entities.id"), unique=True)
+
+
+class PayeeProfile(Base):
+    __tablename__ = "re_payee_profiles"
+    __table_args__ = (UniqueConstraint("payee_id", "revision"),)
+    id = Column(Integer, primary_key=True)
+    payee_id = Column(Integer, ForeignKey("re_payees.id"), nullable=False)
+    revision = Column(Integer, nullable=False)
+    display_name = Column(String(250), nullable=False)
+    legal_name = Column(String(250))
+    kind = Column(String(20), nullable=False)
+    contact = Column(JSON, nullable=False)
+    evidence = Column(Text, nullable=False)
+    actor = Column(String(200), nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class PayeeAssignment(Base):
+    __tablename__ = "re_payee_assignments"
+    __table_args__ = (UniqueConstraint("observation_id", "revision"),)
+    id = Column(Integer, primary_key=True)
+    observation_id = Column(
+        Integer, ForeignKey("re_bank_observations.id"), nullable=False
+    )
+    revision = Column(Integer, nullable=False)
+    payee_id = Column(Integer, ForeignKey("re_payees.id"), index=True)
+    evidence = Column(Text, nullable=False)
+    actor = Column(String(200), nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class PayeeTax(Base):
+    """Only the local terminal can encrypt or decrypt the full identifier."""
+
+    __tablename__ = "re_payee_tax"
+    __table_args__ = (UniqueConstraint("payee_id", "revision"),)
+    id = Column(Integer, primary_key=True)
+    payee_id = Column(Integer, ForeignKey("re_payees.id"), nullable=False)
+    revision = Column(Integer, nullable=False)
+    sealed = Column(Text)
+    last_four = Column(String(4))
+    kind = Column(String(12))
     created_at = Column(DateTime, server_default=func.now(), nullable=False)

@@ -105,8 +105,10 @@ def context(db: Session = Depends(get_db), projection: runtime.Projection = "ful
             "database_engine": db.get_bind().dialect.name,
             "upstream_base_version": UPSTREAM_BASE_VERSION,
             "app_version": __version__,
-            "upstream_reviewed_version": "2.32.0",
-            "portfolio_release": "2026.12-native-workflows.2.32.0.2",
+            "upstream_reviewed_version": "2.32.4",
+            "upstream_reviewed_main": "efe56d58d7626a7aa4d4b7dd9e3784cbbb1272ab",
+            "upstream_reviewed_candidate": "b424f4830d1960be51ba665a837e79d1b7ed5ec0",
+            "portfolio_release": "2026.12-payees.2.33.0.1",
             "schema_revisions": versions,
             "command_schema_digest": schema_digest(),
             "company_session_id": runtime.company_session_id(db),
@@ -114,6 +116,7 @@ def context(db: Session = Depends(get_db), projection: runtime.Projection = "ful
         },
         "agent_contract": {
             "observation_states_max_ids": 200,
+            "payees": "Use payee_register for actual bank/card legs and payee_directory for identities. Payee metadata has a separate payee_digest. Statement labels are evidence only. Tax IDs use the local terminal.",
             "projections": ["full", "compact"],
             "mutation_preconditions": runtime.ConnectionExpectation.model_json_schema(),
             "request_status": "request_result recovers committed synchronous work. submit_operation/operation_status also persist accepted and running stages; explicitly resume interrupted work with its same key.",
@@ -268,6 +271,11 @@ def propose(
             data["expected_connection"] = payload.expected_connection.model_dump(
                 exclude_none=True
             )
+        session_id = runtime.company_session_id(db)
+        if session_id:
+            data.setdefault("expected_connection", {})[
+                "company_session_id"
+            ] = session_id
         hashed = svc.digest(
             {"request": data, "revisions": revisions, "preview": preview}
         )
@@ -540,7 +548,11 @@ def records(
         ("event_id", event_id),
     ):
         if value is not None:
-            column = getattr(model, name, None)
+            column = (
+                model.id
+                if model is m.BankObservation and name == "observation_id"
+                else getattr(model, name, None)
+            )
             if column is None:
                 raise HTTPException(
                     422, detail=f"This collection does not support {name} filtering"
@@ -558,13 +570,16 @@ def records(
             raise HTTPException(
                 422, detail="This collection does not support property filtering"
             )
-    return {
-        "total": q.count(),
-        "offset": offset,
-        "rows": [
-            svc.values(row) for row in q.order_by(model.id).offset(offset).limit(limit)
-        ],
-    }
+    if model is m.BankObservation:
+        reports.read_snapshot(db)
+    rows = [svc.values(row) for row in q.order_by(model.id).offset(offset).limit(limit)]
+    if model is m.BankObservation:
+        from app.portfolio.payees import slots
+
+        payees = slots(db, [r["id"] for r in rows])
+        for row in rows:
+            row["payee"] = payees.get(row["id"])
+    return {"total": q.count(), "offset": offset, "rows": rows}
 
 
 @router.post("/imports/preview")
@@ -631,6 +646,15 @@ def statement_pdf(
         raise error(exc) from exc
 
 
+def _with_payees(db, states):
+    from app.portfolio.payees import slots
+
+    payees = slots(db, [s["observation"]["id"] for s in states])
+    for state in states:
+        state["payee"] = payees.get(state["observation"]["id"])
+    return states
+
+
 @router.get("/observations/{ident}/state")
 def observation_state(
     ident: int,
@@ -641,7 +665,9 @@ def observation_state(
     from app.portfolio.observation_state import observation_state as read_state
 
     try:
-        return runtime.project_state(read_state(db, ident, as_of), projection)
+        return runtime.project_state(
+            _with_payees(db, [read_state(db, ident, as_of)])[0], projection
+        )
     except svc.Problem as exc:
         raise error(exc) from exc
 
@@ -661,7 +687,7 @@ def observation_states(
         )
     try:
         reports.read_snapshot(db)
-        states = read_states(db, ids, as_of)
+        states = _with_payees(db, read_states(db, ids, as_of))
         return {
             "states": [runtime.project_state(state, projection) for state in states],
             "count": len(states),
@@ -672,6 +698,7 @@ def observation_states(
                     {
                         "observation_id": state["observation"]["id"],
                         "state_digest": state["state_digest"],
+                        "payee_digest": (state["payee"] or {}).get("payee_digest"),
                     }
                     for state in states
                 ]
@@ -1237,5 +1264,108 @@ def movement_check(
 
     try:
         return read(db, account_id, start, end, offset, limit, expected_book_digest)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/payee-register")
+def payee_register(
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    payee_id: int | None = Query(None, gt=0),
+    account_id: int | None = Query(None, gt=0),
+    entity_id: int | None = Query(None, gt=0),
+    status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    observation_id: int | None = Query(None, gt=0),
+    counts_only: bool = False,
+    direction: Literal["to", "from"] | None = None,
+    search: str | None = Query(None, min_length=1, max_length=250, pattern=r"\S"),
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.payees import register
+
+    try:
+        return register(
+            db,
+            after_id,
+            limit,
+            expected_book_digest,
+            payee_id,
+            account_id,
+            entity_id,
+            status,
+            start,
+            end,
+            observation_id,
+            counts_only,
+            direction,
+            search,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/payee-directory")
+def payee_directory(
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    payee_id: int | None = Query(None, gt=0),
+    search: str | None = Query(None, min_length=1, max_length=250, pattern=r"\S"),
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.payees import directory
+
+    try:
+        return directory(db, after_id, limit, expected_book_digest, payee_id, search)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/bank-accounts")
+def bank_accounts(
+    entity_id: int | None = Query(None, gt=0),
+    after_id: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.bank_accounts import bank_accounts as overview
+
+    try:
+        return overview(db, entity_id, after_id, limit, expected_book_digest)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/payee-summary")
+def payee_summary(
+    entity_id: int | None = Query(None, gt=0),
+    account_id: int | None = Query(None, gt=0),
+    start: date | None = None,
+    end: date | None = None,
+    status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.payees import summary
+
+    try:
+        return summary(
+            db,
+            entity_id,
+            account_id,
+            start,
+            end,
+            status,
+            offset,
+            limit,
+            expected_book_digest,
+        )
     except svc.Problem as exc:
         raise error(exc) from exc

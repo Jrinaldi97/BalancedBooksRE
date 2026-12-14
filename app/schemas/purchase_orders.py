@@ -6,6 +6,7 @@ from pydantic import BaseModel, field_validator, model_validator
 from app.schemas.common import (
     StrictModel,
     TaxRateFloat,
+    AmountOut,
     TaxRateOut,
     validate_non_negative_line,
 )
@@ -94,10 +95,10 @@ class POResponse(BaseModel):
     date: dt_date
     expected_date: Optional[dt_date] = None
     ship_to: Optional[str] = None
-    subtotal: Decimal = Decimal("0")
+    subtotal: AmountOut = Decimal("0")
     tax_rate: TaxRateOut = Decimal("0")
-    tax_amount: Decimal = Decimal("0")
-    total: Decimal = Decimal("0")
+    tax_amount: AmountOut = Decimal("0")
+    total: AmountOut = Decimal("0")
     notes: Optional[str] = None
     lines: list[POLineResponse] = []
     model_config = {"from_attributes": True}

@@ -25,11 +25,23 @@ def canonical_event_ids(ids):
     return sorted(ids)
 
 
-def allocation_evidence(db, event_ids, through):
-    from app.portfolio.service import get, values, digest, scope
+def _records(db, model, identities):
+    """Stable ordering and the same missing-key guard as individual reads."""
+    from app.portfolio.service import get
+
+    ids = sorted(set(identities))
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        rows = {r.id: r for r in db.query(model).filter(model.id.in_(batch))}
+        for ident in batch:
+            yield rows.get(ident) or get(db, model, ident)
+
+
+def allocation_evidence(db, event_ids, through, *, assessed=None):
+    from app.portfolio.service import values, digest, scope
     from app.portfolio.reconciliation_evidence import coverage_snapshot
 
-    events = [get(db, m.Event, i) for i in sorted(set(event_ids))]
+    events = list(_records(db, m.Event, event_ids))
     allocations = (
         db.query(m.LineAllocation)
         .filter(m.LineAllocation.event_id.in_(event_ids))
@@ -44,20 +56,28 @@ def allocation_evidence(db, event_ids, through):
             obs_ids.add(source["observation_id"])
         obs_ids.update(i for i in source.get("observation_ids", []) if type(i) is int)
     affected_accounts = {
-        get(db, TransactionLine, a.line_id).account_id for a in allocations
+        line.account_id
+        for line in _records(db, TransactionLine, [a.line_id for a in allocations])
     }
+    # The alert bank has already been projected and its cutoff verified in
+    # this read snapshot. A second bank still gets its own full proof.
+    assessed = assessed or {}
     return {
         "event_ids": sorted(set(event_ids)),
         "events": [values(e) for e in events],
         "allocations": [values(a) for a in allocations],
         "effective_revisions": [values(active[i]) for i in sorted(active)],
         "source_observations": [
-            values(get(db, m.BankObservation, i)) for i in sorted(obs_ids)
+            values(o) for o in _records(db, m.BankObservation, obs_ids)
         ],
         "affected_scope_state": [
             {
                 "account_id": account_id,
-                "ledger_digest": digest(ledger(db, through, account_id=account_id)),
+                "ledger_digest": (
+                    assessed[account_id][0]
+                    if account_id in assessed
+                    else digest(ledger(db, through, account_id=account_id))
+                ),
                 "allocation_history_digest": digest(
                     [
                         values(a)
@@ -73,15 +93,20 @@ def allocation_evidence(db, event_ids, through):
                         .order_by(m.LineAllocation.date, m.LineAllocation.id)
                     ]
                 ),
-                "coverage": coverage_snapshot(db, scope(db, account_id), through),
+                "coverage": (
+                    assessed[account_id][1]
+                    if account_id in assessed
+                    else coverage_snapshot(db, scope(db, account_id), through)
+                ),
             }
             for account_id in sorted(affected_accounts)
         ],
     }
 
 
-def validate_allocations(db, assessment, event_ids):
+def validate_allocations(db, assessment, event_ids, preserved=(), *, packet=None):
     from app.portfolio.service import get, fail, cents, scope
+    from app.portfolio.ledger_snapshot import LedgerSnapshot
 
     alert_date = date.fromisoformat(assessment["alert_date"])
     account_id, fund_id = assessment["account_id"], assessment["fund_id"]
@@ -93,7 +118,10 @@ def validate_allocations(db, assessment, event_ids):
         )
     selected = set(event_ids)
     allocations = (
-        db.query(m.LineAllocation).filter(m.LineAllocation.event_id.in_(selected)).all()
+        db.query(m.LineAllocation)
+        .filter(m.LineAllocation.event_id.in_(selected))
+        .order_by(m.LineAllocation.id)
+        .all()
     )
     effective = effective_map(db, alert_date, [a.line_id for a in allocations])
     impact = {ident: 0 for ident in selected}
@@ -160,20 +188,41 @@ def validate_allocations(db, assessment, event_ids):
                 "Allocation must retain explicit source observation and correction ancestry",
             )
         amount = cents(physical.debit) - cents(physical.credit)
+        if preserved and (
+            obs.amount_cents != amount
+            or physical.account_id != account_id
+            or journal.entity_id != bank.entity_id
+        ):
+            fail(
+                "allocation_lineage",
+                "An independent shortage requires the exact observed bank line",
+            )
         if sum(c["amount_cents"] for c in allocation.components) != amount:
             fail(
                 "allocation_lineage",
                 "Replacement allocation must preserve the physical source amount",
             )
+        # A skipped or forked predecessor would produce a false before/after delta.
         prior = (
-            db.get(m.LineAllocation, allocation.supersedes_id)
-            if allocation.supersedes_id
-            else None
+            db.query(m.LineAllocation)
+            .filter(
+                m.LineAllocation.line_id == allocation.line_id,
+                m.LineAllocation.date <= allocation.date,
+                m.LineAllocation.id != allocation.id,
+            )
+            .order_by(m.LineAllocation.date.desc(), m.LineAllocation.id.desc())
+            .first()
         )
-        if prior and (prior.line_id != allocation.line_id or prior.id >= allocation.id):
+        if allocation.supersedes_id != (prior.id if prior else None) or (
+            prior
+            and (
+                prior.id >= allocation.id
+                or sum(c["amount_cents"] for c in prior.components) != amount
+            )
+        ):
             fail(
                 "allocation_lineage",
-                "The allocation predecessor belongs to another source",
+                "Require the immediate allocation predecessor on the same physical line",
             )
         before = (
             prior.components
@@ -249,6 +298,13 @@ def validate_allocations(db, assessment, event_ids):
         fail("unrelated_correction", "Require a source-supported allocation correction")
     start = min(starts)
     checked = []
+    retained = []
+    pending = set(preserved)
+    if pending and (len(selected) != 1 or start != alert_date or not allocations):
+        fail(
+            "replacement_scope", "Separate alerts require a single same-day allocation"
+        )
+
     for bank_id in sorted({a for a, _ in replacements}):
         if bank_id != account_id:
             from app.portfolio.reconciliation_evidence import validate_coverage
@@ -256,45 +312,65 @@ def validate_allocations(db, assessment, event_ids):
             validate_coverage(
                 db, scope(db, bank_id), date.fromisoformat(assessment["as_of"])
             )
-        from app.portfolio.ledger_snapshot import LedgerSnapshot
-
-        snapshot = LedgerSnapshot(db, alert_date, account_id=bank_id, adjustments=False)
-        rows = snapshot.project(alert_date)
-        days = sorted(
-            {start, alert_date}
-            | {
-                date.fromisoformat(r["date"])
-                for r in rows
-                if r["date"] >= start.isoformat()
-            }
+        snapshot = (
+            packet
+            if packet is not None and bank_id == account_id
+            else LedgerSnapshot(db, alert_date, account_id=bank_id, adjustments=False)
         )
-        # Allocation effective dates can change holdings on a day with no new
-        # physical transaction, so include them as well.
-        days = sorted(
-            set(days)
-            | {
-                a.date
-                for a in db.query(m.LineAllocation)
-                .join(TransactionLine, TransactionLine.id == m.LineAllocation.line_id)
-                .filter(
-                    TransactionLine.account_id == bank_id,
-                    m.LineAllocation.date >= start,
-                    m.LineAllocation.date <= alert_date,
-                )
-            }
-        )
-        for day in days:
-            dated = snapshot.project(day)
-            for _, replacement_fund in sorted(
-                (p for p in replacements if p[0] == bank_id), key=repr
-            ):
-                # None is the unassigned scope, not the whole-account balance.
-                amount = sum(
-                    r["debit_cents"] - r["credit_cents"]
-                    for r in dated
-                    if r["fund_id"] == replacement_fund
-                )
-                if amount < 0:
+        funds = {f for a, f in replacements if a == bank_id}
+        for day, daily in _replacement_balances(snapshot, funds, start, alert_date):
+            for replacement_fund in sorted(funds, key=lambda f: repr((bank_id, f))):
+                amount = daily[replacement_fund]
+                if amount < 0 and preserved:
+                    # An unrelated, already negative fund may have received money
+                    # in this batch. Never waive a loss or a newly created deficit.
+                    delta = sum(
+                        c["amount_cents"] * sign
+                        for proof in proofs
+                        if proof["account_id"] == bank_id
+                        for sign, key in (
+                            (1, "after_components"),
+                            (-1, "before_components"),
+                        )
+                        for c in proof[key]
+                        if c.get("fund_id") == replacement_fund
+                    )
+                    detail = f"Actual bank activity leaves account {bank_id} fund {replacement_fund} with a shortage; verify coverage, opening balances and financing. Obligations remain owed."
+                    other = (
+                        db.query(m.ReviewItem)
+                        .filter(
+                            m.ReviewItem.id.in_(pending),
+                            m.ReviewItem.code == "actual_shortage",
+                            m.ReviewItem.status == "open",
+                            m.ReviewItem.event_id.in_(selected),
+                            m.ReviewItem.entity_id == scope(db, bank_id).entity_id,
+                            m.ReviewItem.detail == detail,
+                        )
+                        .first()
+                    )
+                    if (
+                        not other
+                        or delta <= 0
+                        or replacement_fund is None
+                        or (bank_id, replacement_fund) == (account_id, fund_id)
+                    ):
+                        fail(
+                            "replacement_deficit",
+                            "Require the open same-correction shortage of a separately improved fund",
+                        )
+                    pending.remove(other.id)
+                    retained.append(
+                        dict(
+                            review_id=other.id,
+                            account_id=bank_id,
+                            fund_id=replacement_fund,
+                            before_cents=amount - delta,
+                            after_cents=amount,
+                            improvement_cents=delta,
+                            status="open",
+                        )
+                    )
+                elif amount < 0:
                     fail(
                         "replacement_deficit",
                         "A replacement scope has a historical shortfall during the corrected interval",
@@ -307,7 +383,10 @@ def validate_allocations(db, assessment, event_ids):
                         "balance_cents": amount,
                     }
                 )
+    if pending:
+        fail("replacement_scope", "Unmatched preserved review IDs")
     return {
+        "preserved_shortages": retained,
         "corrective_event_ids": sorted(selected),
         "combined_scope_delta_cents": sum(impact.values()),
         "counterfactual_balance_cents": historical - sum(impact.values()),
@@ -318,3 +397,30 @@ def validate_allocations(db, assessment, event_ids):
             "end": alert_date.isoformat(),
         },
     }
+
+
+def _replacement_balances(snapshot, funds, start, end):
+    """Check each observed and allocation-effective day in a single dated pass."""
+    from collections import defaultdict
+    from app.portfolio.dated_balances import fund_movements
+
+    first, last = start.isoformat(), end.isoformat()
+    days = {first, last}
+    days.update(r["date"] for r in snapshot.rows if first <= r["date"] <= last)
+    days.update(
+        day.isoformat()
+        for revisions in snapshot.allocations.values()
+        for day, _, _ in revisions
+        if start <= day <= end
+    )
+    changes = defaultdict(lambda: defaultdict(int))
+    totals = {fund: 0 for fund in funds}
+    for day, fund, delta, _, _ in fund_movements(snapshot, funds):
+        if day < first:
+            totals[fund] += delta
+        elif day <= last:
+            changes[day][fund] += delta
+    for day in sorted(days):
+        for fund, n in changes[day].items():
+            totals[fund] += n
+        yield date.fromisoformat(day), dict(totals)

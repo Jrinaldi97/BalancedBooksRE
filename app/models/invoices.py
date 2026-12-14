@@ -26,6 +26,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.database import Base
+from app.models.column_types import DocumentTaxRate
 
 
 class InvoiceStatus(str, enum.Enum):
@@ -64,7 +65,7 @@ class Invoice(Base):
     ship_zip = Column(String(20), nullable=True)
 
     subtotal = Column(Numeric(15, 2), default=0)
-    tax_rate = Column(Numeric(7, 6), default=0)  # a fraction: 8.875% is 0.08875
+    tax_rate = Column(DocumentTaxRate, default=0)  # a fraction: 8.875% is 0.08875
     tax_amount = Column(Numeric(15, 2), default=0)
     total = Column(Numeric(15, 2), default=0)
     amount_paid = Column(Numeric(15, 2), default=0)

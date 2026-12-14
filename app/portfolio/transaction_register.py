@@ -119,6 +119,9 @@ def register_page(
         .order_by(review.id)
     ):
         open_flags[ident].append(dict(review_id=rid, code=code))
+    from app.portfolio.payees import slots
+
+    payees = slots(db, ids[:limit])
     page = []
     for obs in (
         db.query(m.BankObservation)
@@ -128,6 +131,7 @@ def register_page(
         page.append(
             {
                 "observation": values(obs),
+                "payee": payees.get(obs.id),
                 "selected_flags": [
                     dict(review_id=r, code=c) for r, c in groups[obs.id]
                 ],
@@ -303,10 +307,13 @@ def family_page(db, oid, offset, limit, expected):
     stamp = book_digest(db)
     if (offset or expected) and expected != stamp:
         fail("stale_export", "Refresh the transaction family")
+    from app.portfolio.payees import slots
+
     state = observation_states(db, [oid])[0]
     rows = list(islice(family_rows(db, state), offset, offset + limit + 1))
     return {
         "observation": state["observation"],
+        "payee": slots(db, [oid]).get(oid),
         "book_digest": stamp,
         "rows": [{"kind": k, "event_id": e, "data": d} for k, e, d in rows[:limit]],
         "next_offset": offset + limit if len(rows) > limit else None,
@@ -340,9 +347,13 @@ def write_register(db, target, codes=None, status="open", expected=None):
         "Confidence (research)",
         "Part",
         "Full source or proof (JSON)",
+        "Payee",
+        "Payee ID",
+        "Payee status",
+        "Statement name (unconfirmed)",
     ]
     for i, width in enumerate(
-        (29, 17, 14, 14, 32, 30, 18, 55, 24, 34, 36, 45, 25, 8, 90), 1
+        (29, 17, 14, 14, 32, 30, 18, 55, 24, 34, 36, 45, 25, 8, 90, 36, 14, 20, 42), 1
     ):
         ws.column_dimensions[get_column_letter(i)].width = width
 
@@ -372,10 +383,14 @@ def write_register(db, target, codes=None, status="open", expected=None):
     append(columns, True)
     append(["Snapshot"] + [None] * 13 + [json.dumps(summary)])
     ids = sorted(groups)
+    from app.portfolio.payees import slots
+
     for i in range(0, len(ids), 50):
+        payees = slots(db, ids[i : i + 50])
         for state in observation_states(db, ids[i : i + 50]):
             obs = state["observation"]
             oid = obs["id"]
+            payee = payees.get(oid, {})
             acct = get(db, Account, obs["account_id"])
             entity = get(db, m.Entity, get(db, m.AccountScope, acct.id).entity_id)
             flags = ", ".join(f"{c} #{r}" for r, c in groups[oid])
@@ -397,6 +412,14 @@ def write_register(db, target, codes=None, status="open", expected=None):
                     obs["reference"],
                     flags[:12000],
                     opened[:12000],
+                    None,
+                    None,
+                    None,
+                    None,
+                    payee.get("legal_name") or payee.get("display_name"),
+                    payee.get("payee_id"),
+                    payee.get("status"),
+                    payee.get("statement_name"),
                 ]
             )
 

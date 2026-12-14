@@ -454,8 +454,29 @@ def _company_id() -> str | None:
 
 
 def forget_company_ids() -> None:
-    """For tests that serve another company in the same process."""
+    """Drop the cached identity when the served books have changed."""
     _company_ids.clear()
+
+
+def end_sign_ins_after_restore() -> None:
+    """Rotate both browser sign-ins and Codex connection preconditions.
+
+    A backup may have the same operator, session version and company id as
+    the pre-restore books. No pre-restore session may carry over. The prefix
+    distinguishes restored books for legacy cookies without a company id.
+    """
+    import app.database as database
+    from app.portfolio.models import Entity
+
+    with database.SessionLocal() as db:
+        set_setting(db, COMPANY_SESSION_SETTING, "restored-" + secrets.token_hex(16))
+        # Uncommitted legacy previews may only have included the optimistic
+        # entity counters. Revoke those previews without changing postings.
+        db.query(Entity).update(
+            {Entity.revision: Entity.revision + 1}, synchronize_session=False
+        )
+        db.commit()
+    forget_company_ids()
 
 
 def remember_this_company(session: dict) -> None:
@@ -473,6 +494,8 @@ def signed_in_to_another_company(session: dict) -> bool:
         return False
     signed_in_to = session.get(SESSION_COMPANY_KEY)
     if signed_in_to is None:
+        if company.startswith("restored-"):
+            return True
         session[SESSION_COMPANY_KEY] = company
         return False
     return signed_in_to != company

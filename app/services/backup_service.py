@@ -13,7 +13,8 @@ import os
 import re
 import sqlite3
 import subprocess
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,7 +85,7 @@ def _new_backup_filename(tag: str | None = None) -> str:
     base = f"{company_slug()}_{stamp}" + (f"-{tag}" if tag else "")
     name = f"{base}.{ext}"
     n = 2
-    while (BACKUP_DIR / name).exists():  # two in one second must not overwrite
+    while os.path.lexists(BACKUP_DIR / name):  # two in one second must not overwrite
         name = f"{base}-{n}.{ext}"
         n += 1
     return name
@@ -168,15 +169,26 @@ def _create_sqlite_backup(
             "error": "Active database is not a file-backed SQLite database",
         }
 
-    filename = _new_backup_filename(tag)
-    filepath = BACKUP_DIR / filename
+    # Claim the name before opening it, including on two simultaneous
+    # backups. A full copy must never be world-readable, even briefly.
+    while True:
+        filename = _new_backup_filename(tag)
+        filepath = BACKUP_DIR / filename
+        try:
+            os.close(os.open(filepath, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            continue
+        except OSError:
+            logger.exception("Could not create the SQLite backup")
+            return {"success": False, "error": "Could not create the backup file."}
+        break
 
     try:
         # sqlite3's online backup API gives a consistent snapshot even if
         # the app holds open connections (unlike a raw file copy).
-        with closing(sqlite3.connect(src)) as source, closing(
-            sqlite3.connect(filepath)
-        ) as dest:
+        with closing(
+            sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as source, closing(sqlite3.connect(filepath)) as dest:
             source.backup(dest)
     except sqlite3.Error:
         # Exception text can leak paths/internals into the HTTP response
@@ -199,29 +211,138 @@ def _create_sqlite_backup(
     return {"success": True, "filename": filename, "file_size": file_size}
 
 
+# Read the selected file once. The route must use the same snapshot for
+# company confirmation, revision checks and the eventual copy, even if the
+# named file is replaced while the safety backup is being written.
+_restore_source = ContextVar("bbre_restore_source", default=None)
+
+
+class InvalidBackup(Exception):
+    """The selected file cannot safely replace a local company."""
+
+
+def _inspect_sqlite(source, dest):
+    source.execute("PRAGMA trusted_schema=OFF")
+    source.execute("BEGIN")
+    tables = {
+        r[0]
+        for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    required = {"settings", "accounts", "users", "transactions", "transaction_lines"}
+    # Upstream (#1312) rejects all triggers. BBRE requires its immutable
+    # journal guards. Its company files may also be larger than one GB.
+    if not required <= tables:
+        raise InvalidBackup()
+    revisions = []
+    if "alembic_version" in tables:
+        revisions = source.execute(
+            "SELECT version_num FROM alembic_version LIMIT 2"
+        ).fetchall()
+    if len(revisions) > 1 or (revisions and not isinstance(revisions[0][0], str)):
+        raise InvalidBackup()
+    revision = revisions[0][0] if revisions else None
+    # A backup must not introduce new executable triggers. Compare SQL,
+    # not only names. An older file may lack later tables and guards.
+    trigger_sql = "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
+    triggers = dict(source.execute(trigger_sql))
+    if dest and dest.is_file():
+        with closing(
+            sqlite3.connect(dest.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as live:
+            live_tables = {
+                r[0]
+                for r in live.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            live_triggers = dict(live.execute(trigger_sql))
+            if "alembic_version" in live_tables:
+                active = live.execute(
+                    "SELECT version_num FROM alembic_version"
+                ).fetchone()
+                if active and active[0] == revision:
+                    if (
+                        triggers != live_triggers
+                        or not {t for t in live_tables if t.startswith("re_")} <= tables
+                    ):
+                        raise InvalidBackup()
+        if any(live_triggers.get(name) != sql for name, sql in triggers.items()):
+            raise InvalidBackup()
+        if "re_entities" in live_tables and (
+            not revision
+            or not {"re_entities", "re_bank_observations", "re_events"} <= tables
+        ):
+            raise InvalidBackup()
+    company = source.execute(
+        "SELECT value FROM settings WHERE key='company_name'"
+    ).fetchone()
+    if company and company[0] is not None and not isinstance(company[0], str):
+        raise InvalidBackup()
+    if source.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+        raise InvalidBackup()
+    return {"company_name": company[0] if company else None, "revision": revision}
+
+
+@contextmanager
+def checked_restore(path):
+    """Preflight before audit or safety-copy side effects. Never create a missing source."""
+    pinned = _restore_source.get()
+    if pinned and path in pinned:
+        yield pinned[path][0]
+        return
+    if not _is_sqlite():
+        yield None
+        return
+    source = None
+    try:
+        try:
+            if path.suffix != ".db" or path.is_symlink() or not path.is_file():
+                raise InvalidBackup()
+            # A backup is a complete, closed snapshot. Do not silently
+            # discard uncheckpointed pages from somebody's live database.
+            for suffix in ("-wal", "-journal"):
+                sidecar = Path(str(path) + suffix)
+                if sidecar.exists() and sidecar.stat().st_size:
+                    raise InvalidBackup()
+            source = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+            )
+            facts = _inspect_sqlite(source, _sqlite_db_path())
+        except (OSError, sqlite3.Error) as exc:
+            raise InvalidBackup() from exc
+        token = _restore_source.set({**(pinned or {}), path: (source, facts)})
+        try:
+            yield source
+        finally:
+            _restore_source.reset(token)
+    finally:
+        if source is not None:
+            source.close()
+
+
 def _restore_sqlite_backup(filepath: Path, safe_name: str) -> dict:
-    """Copy a backup .db over the active company's database file."""
+    """Copy a validated backup over an existing file-backed company."""
     dest = _sqlite_db_path()
     if dest is None:
         return {
             "success": False,
             "error": "Active database is not a file-backed SQLite database",
         }
-
-    # Close the app's pooled connections first so the live file can be
-    # rewritten (SQLite locking; also matters for Windows file semantics).
     import app.database as db_module
 
-    db_module.engine.dispose()
-
     try:
-        with closing(sqlite3.connect(filepath)) as source, closing(
-            sqlite3.connect(dest)
-        ) as target:
-            source.backup(target)
+        with checked_restore(filepath) as source:
+            newer = backup_revision_problem(safe_name)
+            if newer:
+                return {"success": False, "error": newer}
+            db_module.engine.dispose()
+            with closing(
+                sqlite3.connect(dest.resolve().as_uri() + "?mode=rw", uri=True)
+            ) as target:
+                source.backup(target)
+    except InvalidBackup:
+        return {"success": False, "error": "Invalid company backup."}
     except sqlite3.Error:
-        # Same shape as _create_sqlite_backup: no exception text in the
-        # user-facing error (py/stack-trace-exposure) — details go to logs.
         logger.exception("SQLite restore failed")
         return {"success": False, "error": "SQLite restore failed. Check logs."}
 
@@ -380,7 +501,8 @@ def backup_path(filename: str) -> Path | None:
     candidate = os.path.normpath(os.path.join(backup_root, safe_name))
     if not candidate.startswith(backup_root + os.sep):
         return None
-    return Path(candidate)
+    path = Path(candidate)
+    return None if path.is_symlink() else path
 
 
 def read_backup_facts(filename: str) -> dict:
@@ -388,7 +510,10 @@ def read_backup_facts(filename: str) -> dict:
     (either may be None). Opened read-only and immutable, so reading never
     changes the file. Empty for a Postgres dump or anything unreadable."""
     path = backup_path(filename)
-    if path is None or path.suffix != ".db" or not path.exists():
+    pinned = _restore_source.get()
+    if pinned and path in pinned:
+        return pinned[path][1].copy()
+    if path is None or path.suffix != ".db" or not path.is_file():
         return {}
     facts = {"company_name": None, "revision": None}
     try:
@@ -440,7 +565,11 @@ def list_company_backups(db: Session) -> list[dict]:
     listed = []
     for path in BACKUP_DIR.iterdir():
         filename = path.name
-        if not path.is_file() or _safe_backup_filename(filename) is None:
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or _safe_backup_filename(filename) is None
+        ):
             continue
         parsed = parse_backup_name(filename)
         owner = parsed["slug"] if parsed else None
@@ -533,7 +662,7 @@ def backup_revision_problem(filename: str) -> str | None:
         known = {rev.revision for rev in script.walk_revisions()}
     except Exception:
         logger.exception("Could not read the migration history")
-        return None
+        return "Cannot verify the backup revision. Nothing was restored."
     if revision in known:
         return None
     return (

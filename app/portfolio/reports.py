@@ -35,9 +35,27 @@ def ledger(
         entity_ids=entity_ids,
         account_id=account_id,
         event_ids=event_ids,
+        candidate_property_id=property_id,
         adjustments=basis == "modified_cash_bank_posting",
     )
     return snapshot.project(end, property_id=property_id, basis=basis)
+
+
+def _lookup(db, model, ids, *columns):
+    """Read requested scalar columns in bounded batches and reject missing IDs."""
+    selected = sorted(set(ids))
+    result = {}
+    for start in range(0, len(selected), 500):
+        result.update(
+            (row[0], row)
+            for row in db.query(model.id, *columns).filter(
+                model.id.in_(selected[start : start + 500])
+            )
+        )
+    for ident in selected:
+        if ident not in result:
+            fail("not_found", f"{model.__name__} {ident} does not exist")
+    return result
 
 
 def statements(
@@ -64,26 +82,47 @@ def statements(
             x.entity_id
             for x in db.query(m.GroupMember).filter_by(group_id=report_group.id)
         ]
-    selected = entity_ids or [e.id for e in db.query(m.Entity)]
-    for ident in selected:
-        get(db, m.Entity, ident)
+    if entity_ids:
+        _lookup(db, m.Entity, entity_ids)
+        selected = entity_ids
+    else:
+        selected = [e.id for e in db.query(m.Entity).order_by(m.Entity.id)]
+    members = set(selected)
     if property_id:
         get(db, m.Property, property_id)
     rows = ledger(db, end, selected, property_id, basis=basis)
     elimination_rows = []
     if len(selected) > 1:
-        for row in list(rows):
+        custody = _lookup(
+            db,
+            m.Fund,
+            (
+                row["fund_id"]
+                for row in rows
+                if row["role"] in ("custody_asset", "custody_liability")
+                and row.get("fund_id")
+            ),
+            m.Fund.beneficiary_id,
+            m.Fund.holder_entity_id,
+        )
+        parties = _lookup(
+            db,
+            m.Party,
+            (fund.beneficiary_id for fund in custody.values()),
+            m.Party.entity_id,
+        )
+        for row in rows:
             eliminate = (
                 row["role"] in ("due_from", "due_to")
-                and row.get("counterparty_id") in selected
+                and row.get("counterparty_id") in members
             )
             if row["role"] in ("custody_asset", "custody_liability") and row.get(
                 "fund_id"
             ):
-                fund = get(db, m.Fund, row["fund_id"])
-                party = get(db, m.Party, fund.beneficiary_id)
+                fund = custody[row["fund_id"]]
+                party = parties[fund.beneficiary_id]
                 eliminate = (
-                    fund.holder_entity_id in selected and party.entity_id in selected
+                    fund.holder_entity_id in members and party.entity_id in members
                 )
             if eliminate:
                 eliminated = {
@@ -129,14 +168,28 @@ def statements(
     meta = {}
     flow = defaultdict(int)
     noncash = []
+    start_iso = start.isoformat()
+    # Most bank rows need only the event kind. Read one scalar JSON path
+    # for the reciprocal entity, without fetching evidence or rationale.
+    classifications = _lookup(
+        db,
+        m.Event,
+        (
+            r.get("classification_event_id", r["event_id"])
+            for r in rows
+            if r["role"] in ("bank", "cash_equivalent")
+            and r["date"] >= start_iso
+            and not (r["opening"] and r["date"] == start_iso)
+        ),
+        m.Event.kind,
+        m.Event.source["counterparty_entity_id"].label("counterparty"),
+    )
     for row in rows:
         key = row["account_id"]
         value = row["debit_cents"] - row["credit_cents"]
         meta[key] = row
         balances[key] += value
-        if row["date"] < start.isoformat() or (
-            row["opening"] and row["date"] == start.isoformat()
-        ):
+        if row["date"] < start_iso or (row["opening"] and row["date"] == start_iso):
             begin[key] += value
         else:
             period[key] += value
@@ -146,12 +199,12 @@ def statements(
                 )
             if row["role"] in ("bank", "cash_equivalent"):
                 group = row.get("cash_flow")
-                event = get(
-                    db, m.Event, row.get("classification_event_id", row["event_id"])
-                )
+                event = classifications[
+                    row.get("classification_event_id", row["event_id"])
+                ]
                 if (
                     event.kind == "transfer"
-                    and event.source.get("counterparty_entity_id") in selected
+                    and event.counterparty in members
                     and len(selected) > 1
                 ):
                     group = "internal"
@@ -218,26 +271,22 @@ def statements(
             issues.append(
                 f"Bank account {bank.account_id} history begins {bank.coverage_start}"
             )
-    reviews = (
-        db.query(m.ReviewItem)
+    review_count = (
+        db.query(m.ReviewItem.id)
         .filter(m.ReviewItem.entity_id.in_(selected), m.ReviewItem.status == "open")
-        .all()
+        .count()
         if selected
-        else []
+        else 0
     )
-    if reviews:
+    if review_count:
         issues.append(
-            f"{len(reviews)} open review items; assess materiality before issuing statements"
+            f"{review_count} open review items; assess materiality before issuing statements"
         )
     # Explicitly disclose noncash events instead of treating movements in debt
     # or fixed assets as proof of investing or financing cash flows.
     events = defaultdict(list)
     for row in rows:
-        if (
-            start.isoformat() <= row["date"]
-            and not row["opening"]
-            and not row["virtual"]
-        ):
+        if start_iso <= row["date"] and not row["opening"] and not row["virtual"]:
             events[row["event_id"]].append(row)
     for ident, lines in events.items():
         if not any(x["role"] in ("bank", "cash_equivalent") for x in lines) and any(
@@ -267,12 +316,24 @@ def statements(
         m.BasisAdjustment.date >= start,
         m.BasisAdjustment.date <= end,
     )
-    for adjustment in adjustment_query:
+    adjustments = adjustment_query.all()
+    adjusted = _lookup(
+        db,
+        Account,
+        (
+            ln["account_id"]
+            for a in adjustments
+            for ln in a.lines
+            if not property_id or ln.get("property_id") == property_id
+        ),
+        Account.account_type,
+    )
+    for adjustment in adjustments:
         difference = 0
         for ln in adjustment.lines:
             if property_id and ln.get("property_id") != property_id:
                 continue
-            if get(db, Account, ln["account_id"]).account_type.value in PL:
+            if adjusted[ln["account_id"]].account_type.value in PL:
                 difference -= ln["debit_cents"] - ln["credit_cents"]
         if difference:
             basis_bridge.append(
@@ -314,7 +375,10 @@ def statements(
     )
     if property_id:
         management_query = management_query.filter_by(property_id=property_id)
-    management_net = sum(x.amount_cents for x in management_query)
+    management_net = sum(
+        x.amount_cents
+        for x in management_query.with_entities(m.ManagementAllocation.amount_cents)
+    )
     checks = {
         "balance_sheet_difference_cents": assets - liabilities - equity,
         "equity_rollforward_difference_cents": equity
@@ -429,10 +493,18 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         q = q.filter_by(entity_id=entity_id)
     if property_id:
         q = q.filter_by(property_id=property_id)
-    allocations = q.all()
+    allocations = q.with_entities(
+        m.ManagementAllocation.account_id,
+        m.ManagementAllocation.amount_cents,
+        m.ManagementAllocation.event_id,
+    ).all()
     if bank_id:
         event_ids = {r["event_id"] for r in rows}
         allocations = [a for a in allocations if a.event_id in event_ids]
+    accounts = _lookup(
+        db, Account, (a.account_id for a in allocations), Account.account_type
+    )
+    fund_details = _lookup(db, m.Fund, funds, m.Fund.code, m.Fund.restriction)
     reviewq = db.query(m.ReviewItem).filter_by(status="open")
     if entity_id:
         reviewq = reviewq.filter_by(entity_id=entity_id)
@@ -448,12 +520,12 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         "income_cents": sum(
             a.amount_cents
             for a in allocations
-            if get(db, Account, a.account_id).account_type.value == "income"
+            if accounts[a.account_id].account_type.value == "income"
         ),
         "expense_cents": -sum(
             a.amount_cents
             for a in allocations
-            if get(db, Account, a.account_id).account_type.value in ("expense", "cogs")
+            if accounts[a.account_id].account_type.value in ("expense", "cogs")
         ),
         "banks": [
             {
@@ -467,9 +539,9 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         "funds": [
             {
                 "fund_id": k,
-                "code": get(db, m.Fund, k).code,
+                "code": fund_details[k].code,
                 "held_cents": v,
-                "restriction": get(db, m.Fund, k).restriction,
+                "restriction": fund_details[k].restriction,
             }
             for k, v in funds.items()
         ],

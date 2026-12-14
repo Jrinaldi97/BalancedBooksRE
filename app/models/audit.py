@@ -7,6 +7,7 @@ from sqlalchemy import Column, Integer, String, DateTime, func
 from sqlalchemy.dialects.postgresql import JSON
 
 from app.database import Base
+from app.portfolio.proof_storage import AuditSnapshotJSON
 
 
 class AuditLog(Base):
@@ -16,8 +17,12 @@ class AuditLog(Base):
     table_name = Column(String(100), nullable=False, index=True)
     record_id = Column(Integer, nullable=False, index=True)
     action = Column(String(10), nullable=False, index=True)  # INSERT, UPDATE, DELETE
-    old_values = Column(JSON, nullable=True)
-    new_values = Column(JSON, nullable=True)
+    old_values = Column(
+        JSON().with_variant(AuditSnapshotJSON(), "sqlite"), nullable=True
+    )
+    new_values = Column(
+        JSON().with_variant(AuditSnapshotJSON(), "sqlite"), nullable=True
+    )
     changed_fields = Column(JSON, nullable=True)
     timestamp = Column(DateTime(timezone=True), server_default=func.now(), index=True)
     source = Column(String(100), nullable=True)  # e.g. "api", "system"

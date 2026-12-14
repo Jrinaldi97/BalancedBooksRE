@@ -17,7 +17,9 @@ from app.models.accounts import Account, AccountType
 from app.models.transactions import Transaction, TransactionLine
 from app.services.accounting import create_journal_entry
 from app.portfolio import models as m, schemas as s
+from app.portfolio.payees import create_payee, update_payee, assign_payee, assign_payees
 from app.portfolio.outgoing_funding import (
+    record_funding_responsibility,
     resolve_outgoing_funding_source,
     resolve_outgoing_funding_batch,
 )
@@ -217,8 +219,12 @@ def create_entity(db, data, actor):
     entity = m.Entity(**data.model_dump())
     db.add(entity)
     db.flush()
-    db.add(m.Party(code=data.code, name=data.name, kind=data.kind, entity_id=entity.id))
+    party = m.Party(code=data.code, name=data.name, kind=data.kind, entity_id=entity.id)
+    db.add(party)
     db.flush()
+    from app.portfolio.payees import holder
+
+    holder(db, entity, party, actor)
     for role, name, kind in TEMPLATES:
         create_account(
             db,
@@ -757,6 +763,11 @@ def import_bank(db, data, actor):
 
 def unposted(db, ident, distinct=False):
     obs = get(db, m.BankObservation, ident)
+    if obs.status == "duplicate":
+        fail(
+            "duplicate_identity",
+            "A confirmed duplicate cannot become an actual movement",
+        )
     if obs.event_id:
         fail("already_posted", f"Bank observation {ident} is already posted")
     if obs.status == "possible_duplicate" and not distinct:
@@ -1708,6 +1719,7 @@ def execute(db, command, actor="codex"):
             "resolve_loan_funding_source",
             "resolve_outgoing_funding_source",
             "resolve_outgoing_funding_batch",
+            "record_funding_responsibility",
         }
         from contextlib import nullcontext
         from app.portfolio.review_effects import ReviewEffects
@@ -4003,3 +4015,10 @@ OPERATIONS["relocate_document"] = relocate_document
 from app.portfolio.review_workspace import RESEARCH_OPERATIONS  # noqa: E402
 
 OPERATIONS.update(RESEARCH_OPERATIONS)
+OPERATIONS.update(
+    record_funding_responsibility=record_funding_responsibility,
+    create_payee=create_payee,
+    update_payee=update_payee,
+    assign_payee=assign_payee,
+    assign_payees=assign_payees,
+)

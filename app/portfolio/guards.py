@@ -96,6 +96,9 @@ def install(connection):
             BEGIN SELECT RAISE(ABORT,'Transfer association history is immutable'); END"""
         )
 
+    if inspect(connection).has_table("re_payee_tax"):
+        install_payee_guards(connection)
+
     if inspect(connection).has_table("re_research_records"):
         install_research_guards(connection)
 
@@ -110,3 +113,27 @@ def install_research_guards(connection):
     WHEN EXISTS(SELECT 1 FROM re_research_records WHERE id=NEW.id OR supersedes_id=NEW.supersedes_id)
     BEGIN SELECT RAISE(ABORT,'Research history is immutable'); END"""
     )
+
+
+def install_payee_guards(connection):
+    for table, column in (
+        ("re_payees", None),
+        ("re_payee_profiles", "payee_id"),
+        ("re_payee_assignments", "observation_id"),
+        ("re_payee_tax", "payee_id"),
+    ):
+        for action in ("UPDATE", "DELETE"):
+            connection.exec_driver_sql(
+                f"""CREATE TRIGGER IF NOT EXISTS {table}_{action}
+            BEFORE {action} ON {table} BEGIN SELECT RAISE(ABORT,'Payee history is immutable'); END"""
+            )
+        conflict = (
+            "code=NEW.code OR party_id=NEW.party_id OR entity_id=NEW.entity_id"
+            if not column
+            else f"({column}=NEW.{column} AND revision=NEW.revision)"
+        )
+        connection.exec_driver_sql(
+            f"""CREATE TRIGGER IF NOT EXISTS {table}_replace BEFORE INSERT ON {table}
+        WHEN EXISTS(SELECT 1 FROM {table} WHERE id=NEW.id OR {conflict})
+        BEGIN SELECT RAISE(ABORT,'Payee history is immutable'); END"""
+        )

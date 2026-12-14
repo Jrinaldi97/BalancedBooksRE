@@ -40,7 +40,16 @@ def test_bounded_states_preserve_full_digest_and_financial_components(db_session
     assert full["truncated"] is False
     assert full["snapshot_digest"] == compact["snapshot_digest"]
     for ident, state, short in zip(ids, full["states"], compact["states"]):
-        assert state == observation_state(db_session, ident)
+        # Accounting state remains byte-for-byte comparable. Current counterparty
+        # metadata has a separate guard so it cannot change financial proofs.
+        assert {k: v for k, v in state.items() if k != "payee"} == observation_state(
+            db_session, ident
+        )
+        assert state["payee"] == short["payee"]
+        assert (
+            state["payee"]["direction"] == "from"
+            and len(state["payee"]["payee_digest"]) == 64
+        )
         for field in (
             "state_digest",
             "event_ids",

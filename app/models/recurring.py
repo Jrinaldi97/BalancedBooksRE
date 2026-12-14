@@ -18,6 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.database import Base
+from app.models.column_types import DocumentTaxRate
 
 
 class RecurringInvoice(Base):
@@ -32,7 +33,7 @@ class RecurringInvoice(Base):
     is_active = Column(Boolean, default=True)
 
     terms = Column(String(50), default="Net 30")
-    tax_rate = Column(Numeric(7, 6), default=0)  # a fraction: 8.875% is 0.08875
+    tax_rate = Column(DocumentTaxRate, default=0)  # a fraction: 8.875% is 0.08875
     notes = Column(Text, nullable=True)
     invoices_created = Column(Integer, default=0)
 

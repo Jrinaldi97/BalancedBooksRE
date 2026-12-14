@@ -120,7 +120,19 @@ def _funding_inputs(db, ids):
                 "scope": "Supply evidence for this withdrawal's actual ownership. Eligibility alone does not establish financing.",
             }
         )
-    return states, result
+        for row in state["reviews"]:
+            if row["code"] != "software_limitation" or row["status"] != "resolved":
+                continue
+            try:
+                proof = json.loads(row["resolution"] or "{}")
+            except (ValueError, TypeError):
+                continue
+            if (
+                isinstance(proof, dict)
+                and proof.get("reason") == "documented_responsibility_only"
+            ):
+                result[-1].setdefault("documented_responsibilities", []).append(proof)
+    return states, result, packet
 
 
 def outgoing_funding_assessments(db, ids):
@@ -146,7 +158,7 @@ def _resolve_withdrawals(db, withdrawals, actor, *, single):
     from app.portfolio.observation_state import observation_states
 
     ids = [w.observation_id for w in withdrawals]
-    states, assessments = _funding_inputs(db, ids)
+    states, assessments, _ = _funding_inputs(db, ids)
     touched_events = set()
     days = defaultdict(set)
     results = []
@@ -214,7 +226,9 @@ def _resolve_withdrawals(db, withdrawals, actor, *, single):
     }
 
 
-def _attribute_withdrawal(db, data, actor, state, assessment):
+def _attribute_withdrawal(
+    db, data, actor, state, assessment, *, responsibility_snapshot=None
+):
     from app.portfolio.service import get, scope, fail, check_date
     from app.portfolio.reports import ledger
 
@@ -537,6 +551,18 @@ def _attribute_withdrawal(db, data, actor, state, assessment):
         old_totals[tuple(row.get(k) for k in DIMENSIONS)] -= row["credit_cents"]
     for row in wanted:
         new_totals[tuple(row.get(k) for k in DIMENSIONS)] += row["amount_cents"]
+    if responsibility_snapshot is not None:
+        return _responsibility(
+            db,
+            data,
+            actor,
+            review,
+            policy,
+            obs,
+            line_id,
+            assessment,
+            responsibility_snapshot,
+        )
     changed = dict(old_totals) != dict(new_totals)
     if changed:
         check_date(db, bank.entity_id, obs.date)
@@ -612,4 +638,149 @@ def _attribute_withdrawal(db, data, actor, state, assessment):
         "financial_entries_added": False,
         "cash_attribution_unchanged": not changed,
         "external_evidence_verification": "not_attested",
+    }
+
+
+def record_funding_responsibility(db, data, actor):
+    """A non-posting alternative for evidenced responsibility in a deficit episode."""
+    states, assessments, snapshot = _funding_inputs(db, [data.observation_id])
+    return _attribute_withdrawal(
+        db, data, actor, states[0], assessments[0], responsibility_snapshot=snapshot
+    )
+
+
+def _responsibility(db, data, actor, review, policy, obs, line_id, assessment, packet):
+    from app.portfolio.service import get, fail
+    from app.portfolio.review_workspace import append
+    from app.portfolio.dated_balances import fund_movements
+
+    component = data.components[0]
+    fund = component.own_fund_id
+    # The policy must enumerate the exact observation, debtor event and
+    # amount together. Free text and matching amounts alone are insufficient.
+    assumptions = policy.assumptions
+    columns = [
+        assumptions.get(key)
+        for key in (
+            "observation_ids",
+            "review_ids",
+            "receivable_event_ids",
+            "amount_cents_by_observation",
+        )
+    ]
+    if (
+        review.code != "software_limitation"
+        or not data.party_id
+        or not fund
+        or not all(
+            field.strip()
+            for field in (
+                policy.evidence,
+                policy.guidance,
+                policy.treatment,
+                policy.reviewed_by,
+            )
+        )
+        or any(
+            type(assumptions.get(k)) is not int
+            for k in ("bank_account_id", "fund_id", "unresolved_fund_id")
+        )
+        or component.source_fund_id not in assessment["unresolved_source_fund_ids"]
+        or assumptions.get("bank_account_id") != obs.account_id
+        or assumptions.get("fund_id") != fund
+        or assumptions.get("unresolved_fund_id") != component.source_fund_id
+        or not all(
+            isinstance(col, list) and all(type(v) is int and v > 0 for v in col)
+            for col in columns
+        )
+        or len({len(col) for col in columns}) != 1
+        or any(len(set(col)) != len(col) for col in columns[:3])
+        or (obs.id, review.id, review.event_id, -obs.amount_cents) not in zip(*columns)
+    ):
+        fail(
+            "responsibility_policy",
+            "Require an exact current policy for this receivable, fund, bank, amount and review",
+        )
+
+    shortage = get(db, m.ReviewItem, data.open_shortage_review_id)
+    detail = f"Actual bank activity leaves account {obs.account_id} fund {fund} with a shortage; verify coverage, opening balances and financing. Obligations remain owed."
+    if (
+        shortage.status != "open"
+        or shortage.code != "actual_shortage"
+        or shortage.entity_id != review.entity_id
+        or shortage.detail != detail
+        or not shortage.event_id
+    ):
+        fail(
+            "responsibility_shortage",
+            "Identify a separate open shortage for this bank and fund",
+        )
+    start = get(db, m.Event, shortage.event_id).date
+    changes = defaultdict(int)
+    observed_day = obs.date.isoformat()
+    linked = False
+    for day, _, delta, line, effective_event in fund_movements(packet, {fund}):
+        if day <= observed_day:
+            changes[day] += delta
+            if day == start.isoformat() and shortage.event_id in (
+                line["event_id"],
+                effective_event,
+            ):
+                linked = True
+    if (
+        not linked
+        or start > obs.date
+        or any(r["date"] <= observed_day for r in packet.adjustments)
+    ):
+        fail(
+            "responsibility_shortage",
+            "Require a dated fund movement tied to the open deficit without bank basis adjustments",
+        )
+    balance = 0
+    for day in sorted(set(changes) | {observed_day}):
+        balance += changes[day]
+        if day >= start.isoformat() and balance >= 0:
+            fail(
+                "responsibility_shortage",
+                "The cited deficit does not continue through this withdrawal",
+            )
+    proof = dict(
+        reason="documented_responsibility_only",
+        policy_id=policy.id,
+        observation_id=obs.id,
+        physical_line_id=line_id,
+        obligation_event_id=review.event_id,
+        responsible_fund_id=fund,
+        unresolved_source_fund_id=component.source_fund_id,
+        preserved_shortage_review_id=shortage.id,
+        recorded_closing_cents=balance,
+        withdrawal_cents=component.amount_cents,
+        evidence=data.evidence,
+        component_evidence=component.evidence,
+        source_cash_verified=False,
+        cash_attribution_unchanged=True,
+        external_evidence_verification="not_attested",
+        review_id=review.id,
+        funding_digest=data.expected_funding_digest,
+        shortage_date=start.isoformat(),
+        next_step="Reconcile the open deficit. Reopen this review and run guarded outgoing funding before changing attribution.",
+    )
+    receipt = append(
+        db,
+        "funding_responsibility",
+        actor,
+        proof,
+        observation_id=obs.id,
+        review_id=review.id,
+        account_id=obs.account_id,
+        amount_cents=component.amount_cents,
+    )
+    review.resolution = json.dumps(proof, sort_keys=True)
+    review.status = "resolved"
+    return {
+        **proof,
+        "record_id": receipt["record"]["id"],
+        "resolved_review_ids": [review.id],
+        "bank_cash_delta_cents": 0,
+        "financial_entries_added": False,
     }

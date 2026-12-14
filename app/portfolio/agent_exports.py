@@ -3,6 +3,9 @@
 import hashlib
 import json
 from urllib.parse import urlencode
+from collections import defaultdict
+from sqlalchemy import func, literal_column, Text
+from sqlalchemy.orm import aliased
 
 from app.portfolio import models as m
 from app.portfolio.reports import read_snapshot
@@ -34,11 +37,17 @@ def review_register(
         query = query.filter(m.ReviewItem.status == status)
     if code:
         query = query.filter(m.ReviewItem.code == code)
-    records = query.order_by(m.ReviewItem.id).limit(limit + 1).all()
-    more = len(records) > limit
+    # Long resolutions can each contain an entire statement proof.
+    # Keep only a small source window alongside the compact output.
+    records = query.order_by(m.ReviewItem.id).limit(limit + 1).yield_per(8)
+    more = False
     rows = []
-    for row in records[:limit]:
+    for row in records:
+        if len(rows) == limit:
+            more = True
+            break
         raw = row.resolution or ""
+        encoded = raw.encode()
         reason = None
         try:
             decoded = json.loads(raw)
@@ -58,8 +67,8 @@ def review_register(
                 "reason": str(reason)[:200] if reason else None,
                 "detail_excerpt": row.detail[:240],
                 "excerpt_only": True,
-                "resolution_bytes": len(raw.encode()),
-                "resolution_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                "resolution_bytes": len(encoded),
+                "resolution_sha256": hashlib.sha256(encoded).hexdigest(),
                 "full_proof_ref": "/api/portfolio/proof?"
                 + urlencode({"kind": "review", "identity": str(row.id)}),
                 "source_verification": "Not inferred from database closure",
@@ -97,11 +106,10 @@ def proof_page(db, kind, identity, offset=0, limit=8192, expected_digest=None):
         except (TypeError, ValueError):
             fail("proof_identity", "Use a numeric proposal or review ID")
         if kind == "proposal":
-            raw = json.dumps(
-                get(db, m.Proposal, ident).preview,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
+            projection = db.query(m.Proposal.preview).filter_by(id=ident).first()
+            if projection is None:
+                fail("not_found", f"Proposal {ident} does not exist")
+            raw = json.dumps(projection.preview, sort_keys=True, separators=(",", ":"))
         else:
             raw = get(db, m.ReviewItem, ident).resolution or ""
     else:
@@ -132,7 +140,8 @@ def proof_page(db, kind, identity, offset=0, limit=8192, expected_digest=None):
 
 
 def run_manifest(db, keys):
-    from app.portfolio.operations import operation_status, verification_state
+    from app.portfolio.operations import operation_status
+    from app.portfolio.operation_models import OperationVerification
 
     if (
         not isinstance(keys, list)
@@ -143,78 +152,134 @@ def run_manifest(db, keys):
         fail("manifest_keys", "Choose 1 to 200 unique exact operation keys")
     read_snapshot(db)
     revision = book_digest(db)
-    current_revisions = {str(e.id): e.revision for e in db.query(m.Entity)}
-    receipts = {
-        row.key: row
-        for row in db.query(m.RequestRecord).filter(m.RequestRecord.key.in_(keys))
+    current_revisions = {
+        str(e.id): e.revision for e in db.query(m.Entity.id, m.Entity.revision)
     }
+    # Compute full effect digests without collecting as many as 200
+    # decoded batch results. Only the compact manifest fields survive.
+    request = m.RequestRecord
+    receipts = {}
+    by_key = {}
+    for receipt in (
+        db.query(request.key, request.operation, request.digest, request.result)
+        .filter(request.key.in_(keys))
+        .yield_per(1)
+    ):
+        by_key[receipt.key] = sorted(
+            set(
+                receipt.result.get("review_lifecycle", {}).get(
+                    "preexisting_closed_ids", []
+                )
+            )
+            | set(receipt.result.get("resolved_review_ids", []))
+        )
+        receipts[receipt.key] = {
+            "body_digest": receipt.digest,
+            "effect_digest": digest(
+                {k: v for k, v in receipt.result.items() if k != "replayed"}
+            ),
+            "operation": receipt.operation,
+        }
     proposals = {key: [] for key in keys}
+    # Keep the JSON path literal on SQLite so the lookup can use the
+    # expression index. Never decode a preview or a full result for status.
+    request_key = (
+        func.json_extract(m.Proposal.request, literal_column("'$.key'"))
+        if db.get_bind().dialect.name == "sqlite"
+        else m.Proposal.request["key"].as_string()
+    )
+    committed = m.Proposal.committed_result
     for row in (
-        db.query(m.Proposal)
-        .filter(m.Proposal.request["key"].as_string().in_(keys))
+        db.query(
+            m.Proposal.id,
+            m.Proposal.digest,
+            m.Proposal.revisions,
+            request_key.label("request_key"),
+            (
+                committed.is_not(None) & committed.cast(Text).notin_(("null", "{}"))
+            ).label("committed"),
+        )
+        .filter(request_key.in_(keys))
         .order_by(m.Proposal.id)
     ):
-        proposals[row.request["key"]].append(
+        proposals[row.request_key].append(
             {
                 "proposal_id": row.id,
                 "digest": row.digest,
                 "state": (
                     "committed"
-                    if row.committed_result
+                    if row.committed
                     else "stale" if row.revisions != current_revisions else "prepared"
                 ),
             }
         )
+    # A manifest requires current status only, including current attestations
+    # outside the compact history window. Fetch both dimensions in batches.
+    review_ids = sorted({rid for ids in by_key.values() for rid in ids})
+    reviews = {}
+    for start in range(0, len(review_ids), 500):
+        for row in db.query(
+            m.ReviewItem.id, m.ReviewItem.status, m.ReviewItem.resolved_event_id
+        ).filter(m.ReviewItem.id.in_(review_ids[start : start + 500])):
+            reviews[row.id] = {
+                "review_id": row.id,
+                "status": row.status,
+                "resolved_event_id": row.resolved_event_id,
+            }
+    attestations = defaultdict(list)
+    if receipts:
+        v = OperationVerification
+        successor = aliased(v)
+        superseded = (
+            db.query(successor.id)
+            .filter(successor.key == v.key, successor.supersedes_id == v.id)
+            .exists()
+        )
+        for row in (
+            db.query(
+                v.id,
+                v.key,
+                v.scope,
+                v.status,
+                v.effect_digest,
+                v.proof_reference,
+                v.source_documents,
+            )
+            .filter(v.key.in_(receipts), ~superseded)
+            .order_by(v.id)
+        ):
+            entry = dict(row._mapping)
+            attestations[entry.pop("key")].append(entry)
+    durable_by_key = (
+        {
+            row.key: row
+            for row in db.query(m.AgentOperation.key, m.AgentOperation.digest).filter(
+                m.AgentOperation.key.in_(set(keys) - receipts.keys())
+            )
+        }
+        if len(keys) > len(receipts)
+        else {}
+    )
     rows = []
     for key in keys:
         receipt = receipts.get(key)
         if receipt:
-            verification = verification_state(db, key, "compact")
-            review_ids = set(
-                receipt.result.get("review_lifecycle", {}).get(
-                    "preexisting_closed_ids", []
-                )
-            ) | set(receipt.result.get("resolved_review_ids", []))
             rows.append(
                 {
                     "key": key,
                     "state": "committed",
-                    "body_digest": receipt.digest,
-                    "effect_digest": digest(
-                        {k: v for k, v in receipt.result.items() if k != "replayed"}
-                    ),
-                    "operation": receipt.operation,
+                    **receipt,
                     "proposals": proposals[key],
                     "review_states": [
-                        {
-                            "review_id": row.id,
-                            "status": row.status,
-                            "resolved_event_id": row.resolved_event_id,
-                        }
-                        for row in db.query(m.ReviewItem)
-                        .filter(m.ReviewItem.id.in_(review_ids))
-                        .order_by(m.ReviewItem.id)
+                        dict(reviews[rid]) for rid in by_key[key] if rid in reviews
                     ],
-                    "attestations": [
-                        {
-                            field: entry.get(field)
-                            for field in (
-                                "id",
-                                "scope",
-                                "status",
-                                "effect_digest",
-                                "proof_reference",
-                                "source_documents",
-                            )
-                        }
-                        for entry in verification["latest_attestations"]
-                    ],
+                    "attestations": attestations[key],
                     "full_result_ref": "/api/portfolio/requests?"
                     + urlencode({"key": key}),
                 }
             )
         else:
-            durable = db.get(m.AgentOperation, key)
+            durable = durable_by_key.get(key)
             status = operation_status(db, key, "compact") if durable else None
             rows.append(
                 {

@@ -254,6 +254,10 @@ def sqlite_live_db(tmp_path, monkeypatch):
     """A file-backed 'live' database plus an isolated BACKUP_DIR."""
     live = tmp_path / "company.db"
     with sqlite3.connect(live) as conn:
+        # Minimum company shape verified before restoring a SQLite file.
+        for table in ("accounts", "users", "transactions", "transaction_lines"):
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE settings (key TEXT, value TEXT)")
         conn.execute("CREATE TABLE t (v TEXT)")
         conn.execute("INSERT INTO t VALUES ('original')")
     backup_dir = tmp_path / "backups"

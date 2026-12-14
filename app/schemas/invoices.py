@@ -8,6 +8,7 @@ from app.models.invoices import InvoiceStatus
 from app.schemas.common import (
     StrictModel,
     TaxRate,
+    AmountOut,
     TaxRateOut,
     validate_non_negative_line,
 )
@@ -162,12 +163,12 @@ class InvoiceResponse(BaseModel):
     ship_city: Optional[str]
     ship_state: Optional[str]
     ship_zip: Optional[str]
-    subtotal: Decimal
+    subtotal: AmountOut
     tax_rate: TaxRateOut
-    tax_amount: Decimal
-    total: Decimal
-    amount_paid: Decimal
-    balance_due: Decimal
+    tax_amount: AmountOut
+    total: AmountOut
+    amount_paid: AmountOut
+    balance_due: AmountOut
     notes: Optional[str]
     class_id: Optional[int] = None
     job_id: Optional[int] = None

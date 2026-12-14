@@ -71,7 +71,14 @@ def books_check(db, entity_id, after_id, limit, expected, check="journals"):
         "entity_id": entity_id,
         "journals_checked": scope.count(),
         "exceptions": [dict(row._mapping) for row in page[:limit]],
-        "exception_count": issues.count(),
+        # Count the part outside the cursor, even if a damaged database
+        # has nonpositive IDs. An exhausted page already establishes the
+        # exact number after the cursor, avoiding a second full scan.
+        "exception_count": (
+            issues.count()
+            if len(page) > limit
+            else len(page) + issues.filter(journal.transaction_id <= after_id).count()
+        ),
         "next_after_id": page[limit - 1].transaction_id if len(page) > limit else None,
         "checks": [
             "At least two lines per posted portfolio journal",

@@ -5,6 +5,7 @@
 
 
 import logging
+from contextlib import nullcontext
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -15,6 +16,7 @@ from typing import Optional
 from app.database import get_db
 from app.routes._roles import require_admin
 from app.services import backup_service
+from app.services.restore_guard import desktop_gate
 from app.services.backup_service import (
     PRE_RESTORE_TAG,
     create_backup,
@@ -82,7 +84,7 @@ def download_backup(filename: str, request: Request, db: Session = Depends(get_d
 
 
 @router.post("/restore")
-def restore(data: RestoreRequest, db: Session = Depends(get_db)):
+def restore(data: RestoreRequest, request: Request, db: Session = Depends(get_db)):
     """Replace this company's books with a backup.
 
     Refused, with nothing changed: a name that is not a backup file (400),
@@ -119,6 +121,40 @@ def restore(data: RestoreRequest, db: Session = Depends(get_db)):
             },
         )
 
+    try:
+        local = backup_service._is_sqlite()
+        with desktop_gate.replace() if local else nullcontext():
+            if local:
+                from app.portfolio.operation_models import AgentOperation
+
+                if (
+                    db.query(AgentOperation.key)
+                    .filter(AgentOperation.status.in_(("accepted", "running")))
+                    .first()
+                ):
+                    raise HTTPException(
+                        409,
+                        detail={
+                            "code": "operation_pending",
+                            "message": "Recover or finish pending portfolio operations before restoring.",
+                        },
+                    )
+            with backup_service.checked_restore(filepath):
+                result = _restore_checked(db, data, filepath)
+            if local:
+                request.session.clear()
+            return result
+    except backup_service.InvalidBackup as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "not_a_backup",
+                "message": "Select a complete, readable company backup. Nothing was restored.",
+            },
+        ) from exc
+
+
+def _restore_checked(db, data, filepath):
     other = backup_service.other_company(db, filepath.name)
     if other and not data.allow_other_company:
         raise HTTPException(
@@ -173,6 +209,24 @@ def restore(data: RestoreRequest, db: Session = Depends(get_db)):
             ).strip(),
         )
 
+    # Pin and verify the recovery copy while the original schema is
+    # still available. A failed upgrade can leave incompatible tables
+    # or triggers in the destination, which must not block rollback.
+    recovery = backup_service.backup_path(safety["filename"])
+    if recovery is None:
+        raise HTTPException(
+            500, detail="Could not open the safety backup. Nothing was restored."
+        )
+    try:
+        with backup_service.checked_restore(recovery):
+            return _replace_from_snapshot(db, filepath, safety)
+    except backup_service.InvalidBackup as exc:
+        raise HTTPException(
+            500, detail="Could not verify the safety backup. Nothing was restored."
+        ) from exc
+
+
+def _replace_from_snapshot(db, filepath, safety):
     result = restore_backup(db, filepath.name)
     if not result.get("success"):
         # Map the service's error string to the right HTTP code so a missing
@@ -187,7 +241,9 @@ def restore(data: RestoreRequest, db: Session = Depends(get_db)):
             status_code = 500
             # A copy that failed part-way must not be left in place: put the
             # books back from the safety copy, and say where it is either way.
-            restore_backup(db, safety["filename"])
+            rollback = restore_backup(db, safety["filename"])
+            if not rollback.get("success"):
+                err += " Automatic recovery failed. Stop using this company."
             err = (
                 f"{err} Your books as they were are in the safety backup "
                 f"{safety['filename']}."
@@ -195,16 +251,24 @@ def restore(data: RestoreRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status_code, detail=err)
 
     upgraded = backup_service.bring_restored_books_up_to_date()
+    if upgraded.get("success") and backup_service._is_sqlite():
+        from app.services.auth import end_sign_ins_after_restore
+
+        try:
+            end_sign_ins_after_restore()
+        except Exception:
+            logger.exception("Failed to rotate the restored company identity")
+            upgraded = {"success": False, "error": "Could not reset sign-ins."}
     if not upgraded.get("success"):
-        # Put the books back as they were rather than leave a file this
-        # version cannot use.
-        restore_backup(db, safety["filename"])
+        rollback = restore_backup(db, safety["filename"])
+        state = (
+            "Your books are as they were before the restore"
+            if rollback.get("success")
+            else "Automatic recovery failed. Stop using this company and recover the safety backup"
+        )
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"{upgraded.get('error')} Your books are as they were before the "
-                f"restore (safety backup {safety['filename']})."
-            ),
+            detail=f"{upgraded.get('error')} {state} (safety backup {safety['filename']}).",
         )
     # The books now carry the backup's company name. The company list (the
     # picker) kept the name from before the restore, so a backup made before
