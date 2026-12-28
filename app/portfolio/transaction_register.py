@@ -655,10 +655,86 @@ def receipt_candidates(
     }
 
 
-def movement_check(db, account_id, start, end, after_id, limit, expected):
-    """Tie posted bank or issuer observations to identified physical movements."""
+def _physical_movements(db, account_id, start, end):
+    """Yield one signed nonzero movement per event, date and account."""
     from app.portfolio.service import cents
 
+    # Use line-level scalars, not an Event ORM result. Otherwise two real
+    # lines with the same event, date and amounts can collapse into one row.
+    physical = (
+        db.query(
+            m.Event.id,
+            m.Event.kind,
+            m.Event.source,
+            m.Event.corrects_id,
+            Transaction.date,
+            TransactionLine.id,
+            TransactionLine.debit,
+            TransactionLine.credit,
+        )
+        .select_from(TransactionLine)
+        .join(Transaction, Transaction.id == TransactionLine.transaction_id)
+        .join(m.JournalScope, m.JournalScope.transaction_id == Transaction.id)
+        .join(m.Event, m.Event.id == m.JournalScope.event_id)
+        .filter(
+            TransactionLine.account_id == account_id,
+            Transaction.date.between(start, end),
+        )
+        .order_by(m.Event.id, TransactionLine.id)
+        .yield_per(256)
+    )
+    for eid, lines in groupby(physical, itemgetter(0)):
+        totals = defaultdict(int)
+        for _, kind, source, corrects_id, day, _, debit, credit in lines:
+            totals[day] += cents(debit) - cents(credit)
+        for day, amount in totals.items():
+            if amount:
+                yield eid, day, amount, kind, source, corrects_id
+
+
+_EXPLAINED = ("verified_opening", "declared_opening", "verified_card_correction")
+_EXCEPTIONS = (
+    "observation",
+    "unassigned_journal",
+    "unverified_opening",
+    "provisional_settlement",
+)
+
+
+def _journal_classification(eid, kind, starts, pairs, provisional):
+    if eid in starts:
+        detail = starts[eid]
+        if detail.get("declared_only"):
+            return "declared_opening", detail
+        return "verified_opening", detail
+    if kind in ("opening", "opening_balance"):
+        return "unverified_opening", {
+            "follow_up": "Check the initial journal, statement balance, document link and earlier activity."
+        }
+    if eid in pairs:
+        detail = pairs[eid]
+        if detail["bank_date"][:7] != detail["issuer_date"][:7]:
+            detail = {
+                **detail,
+                "crosses_month": True,
+                "follow_up": "Check the issuer effective date against the statement. Bank and issuer months differ.",
+            }
+        return "verified_card_correction", detail
+    if eid in provisional:
+        return "provisional_settlement", provisional[eid]
+    return "unassigned_journal", {}
+
+
+def movement_check(
+    db, account_id, start, end, after_id, limit, expected, view="discrepancies"
+):
+    """Tie posted bank or issuer observations to identified physical movements."""
+    from app.portfolio.movement_cards import verified_card_pairs
+    from app.portfolio.movement_openings import verified_openings
+    from app.portfolio.movement_settlements import provisional_settlements
+
+    if view not in ("discrepancies", "explained"):
+        fail("movement_view", "Choose discrepancies or explained")
     read_snapshot(db)
     if start > end:
         fail("date_range", "The end must follow the start")
@@ -693,67 +769,60 @@ def movement_check(db, account_id, start, end, after_id, limit, expected):
         if event_id:
             by_event[event_id].append(oid)
     actual = defaultdict(int)
-    unmatched = []
-    # Use line-level scalars, not an Event ORM result. Otherwise two real
-    # lines with the same event, date and amounts can collapse into one row.
-    physical = (
-        db.query(
-            m.Event.id,
-            m.Event.kind,
-            m.Event.source,
-            Transaction.date,
-            TransactionLine.id,
-            TransactionLine.debit,
-            TransactionLine.credit,
-        )
-        .select_from(TransactionLine)
-        .join(Transaction, Transaction.id == TransactionLine.transaction_id)
-        .join(m.JournalScope, m.JournalScope.transaction_id == Transaction.id)
-        .join(m.Event, m.Event.id == m.JournalScope.event_id)
-        .filter(
-            TransactionLine.account_id == account_id,
-            Transaction.date.between(start, end),
-        )
-        .order_by(m.Event.id, TransactionLine.id)
-        .yield_per(256)
-    )
-    opening = movement = unmatched_count = 0
-    for eid, lines in groupby(physical, itemgetter(0)):
-        totals = defaultdict(int)
-        for _, kind, source, day, _, debit, credit in lines:
-            totals[day] += cents(debit) - cents(credit)
-        for day, amount in totals.items():
-            if not amount:
+    pending = []
+    openings, corrections, settlements = [], [], []
+    counts = dict.fromkeys((*_EXCEPTIONS, *_EXPLAINED), 0)
+    movement = ordinary = 0
+    for candidate in _physical_movements(db, account_id, start, end):
+        eid, day, amount, kind, source, _ = candidate
+        movement += amount
+        if not isinstance(source, dict):
+            fail("movement_source", f"Check source on event {eid}")
+        linked = source.get("observation_ids", [])
+        if not isinstance(linked, list):
+            fail("movement_source", f"Check observation references on event {eid}")
+        pointers = {
+            v
+            for v in (source.get("observation_id"), *linked, *by_event.get(eid, ()))
+            if type(v) is int and v in observations and observations[v][0] == day
+        }
+        if kind in ("opening", "opening_balance"):
+            openings.append(candidate)
+        elif account.role == "credit_card" and kind == "card_settlement_provisional":
+            # Never use a provisional adjustment to satisfy a payment observation.
+            if not pointers and not linked and "observation_id" not in source:
+                settlements.append(candidate)
+        elif len(pointers) == 1:
+            actual[pointers.pop()] += amount
+            continue
+        elif account.role == "credit_card" and kind in (
+            "correction",
+            "card_legacy_bank_link",
+        ):
+            corrections.append(candidate)
+        else:
+            # Even before filtering the candidates, an ordinary exception
+            # beyond the requested range cannot enter the page.
+            ordinary += 1
+            if view == "explained" or ordinary > after_id + limit:
+                counts["unassigned_journal"] += 1
                 continue
-            if kind == "opening":
-                opening += amount
-                continue
-            movement += amount
-            src = source or {}
-            linked = src.get("observation_ids", [])
-            if not isinstance(linked, list):
-                fail("movement_source", f"Check observation references on event {eid}")
-            pointers = {
-                v
-                for v in (src.get("observation_id"), *linked, *by_event.get(eid, ()))
-                if type(v) is int and v in observations and observations[v][0] == day
-            }
-            if len(pointers) == 1:
-                actual[pointers.pop()] += amount
-            else:
-                if unmatched_count < after_id + limit:
-                    unmatched.append((eid, day, amount))
-                unmatched_count += 1
+        pending.append((eid, day, amount, kind))
 
-    # Observation discrepancies precede unassigned journals. Count all of
-    # them but construct response dictionaries only for the requested page.
+    # Fetch corroboration only for candidates, after closing the streaming
+    # cursor. Counterparts and first statements may lie outside this window.
+    starts = verified_openings(db, account_id, openings) if openings else {}
+    pairs = verified_card_pairs(db, account_id, corrections) if corrections else {}
+    provisional = provisional_settlements(db, account_id, settlements)
     rows = []
-    differences = 0
     for oid, (day, amount, status, event_id) in observations.items():
         identified = actual.get(oid, 0)
         if status == "posted" and event_id and identified == amount:
             continue
-        if after_id <= differences < after_id + limit:
+        if (
+            view == "discrepancies"
+            and after_id <= counts["observation"] < after_id + limit
+        ):
             rows.append(
                 {
                     "type": "observation",
@@ -764,18 +833,42 @@ def movement_check(db, account_id, start, end, after_id, limit, expected):
                     "identified_ledger_cents": identified,
                 }
             )
-        differences += 1
-    first = max(0, after_id - differences)
-    for eid, day, amount in unmatched[first : first + limit - len(rows)]:
-        rows.append(
-            {
-                "type": "unassigned_journal",
-                "event_id": eid,
-                "date": day.isoformat(),
-                "amount_cents": amount,
-            }
+        counts["observation"] += 1
+
+    position = counts["observation"] if view == "discrepancies" else 0
+    opening = provisional_cents = 0
+    suspense_openings = cross_month_pairs = 0
+    for eid, day, amount, kind in pending:
+        category, detail = _journal_classification(
+            eid, kind, starts, pairs, provisional
         )
-    discrepancies = differences + unmatched_count
+        counts[category] += 1
+        if category in ("verified_opening", "declared_opening"):
+            opening += amount
+            movement -= amount
+            suspense_openings += bool(detail.get("offset_in_suspense"))
+        elif category == "verified_card_correction" and detail.get("crosses_month"):
+            cross_month_pairs += amount > 0
+        elif category == "provisional_settlement":
+            provisional_cents += amount
+        explained = category in _EXPLAINED
+        if explained != (view == "explained"):
+            continue
+        if after_id <= position < after_id + limit:
+            rows.append(
+                {
+                    **detail,
+                    "type": category,
+                    "event_id": eid,
+                    "date": day.isoformat(),
+                    "amount_cents": amount,
+                }
+            )
+        position += 1
+
+    discrepancies = sum(counts[k] for k in _EXCEPTIONS)
+    explained_count = sum(counts[k] for k in _EXPLAINED)
+    total = discrepancies if view == "discrepancies" else explained_count
     return {
         "account_id": account_id,
         "start": start.isoformat(),
@@ -785,9 +878,17 @@ def movement_check(db, account_id, start, end, after_id, limit, expected):
         "observed_cents": observed,
         "ledger_movement_cents": movement,
         "opening_journal_cents": opening,
+        "provisional_settlement_cents": provisional_cents,
         "unposted_or_unlinked": unlinked,
         "discrepancies": discrepancies,
+        "explained": explained_count,
+        "classification_counts": counts,
+        "follow_up_counts": {
+            "openings_with_suspense_offset": suspense_openings,
+            "card_pairs_crossing_months": cross_month_pairs,
+        },
+        "view": view,
         "rows": rows,
-        "next_offset": after_id + limit if discrepancies > after_id + limit else None,
-        "scope": "Original signed movements in the selected interval. Statement completeness and economic classification require separate evidence.",
+        "next_offset": after_id + limit if total > after_id + limit else None,
+        "scope": "Signed physical activity excludes openings and includes provisional adjustments. Check dates, statement coverage and offset classifications separately.",
     }

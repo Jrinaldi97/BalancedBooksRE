@@ -118,7 +118,7 @@ def context(
         "company_file": Path(database).name if database else None,
         "database_engine": db.get_bind().dialect.name,
         "app_version": __version__,
-        "portfolio_release": "2026.12-performance.2.35.0.1",
+        "portfolio_release": "2026.12-movements.2.35.1.1",
         "schema_revisions": versions,
         "command_schema_digest": schema_digest(),
         "company_session_id": session_id,
@@ -1382,12 +1382,15 @@ def movement_check(
     offset: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(100, ge=1, le=200),
     expected_book_digest: str | None = None,
+    view: Literal["discrepancies", "explained"] = "discrepancies",
     db: Session = Depends(get_db),
 ):
     from app.portfolio.transaction_register import movement_check as read
 
     try:
-        return read(db, account_id, start, end, offset, limit, expected_book_digest)
+        return read(
+            db, account_id, start, end, offset, limit, expected_book_digest, view
+        )
     except svc.Problem as exc:
         raise error(exc) from exc
 

@@ -54,7 +54,7 @@ app = BUNDLE(
     bundle_identifier="com.balancedbooksre.desktop",
     info_plist={
         "CFBundleShortVersionString": version,
-        "CFBundleVersion": "20261228.2",
+        "CFBundleVersion": "20261228.3",
         "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "NSDocumentsFolderUsageDescription": "Save accounting statements and exports you request.",

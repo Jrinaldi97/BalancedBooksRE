@@ -280,6 +280,95 @@ def test_immediate_filter_change_keeps_the_new_reporting_period(
     assert page.evaluate("PortfolioPage.pinnedReport().get('end')") == "2026-03-31"
 
 
+@pytest.mark.parametrize("reject", [False, True])
+def test_late_home_page_keeps_the_new_file_picker(portfolio_page, reject):
+    """Finish a slow overview only after the import screen is ready."""
+    page = portfolio_page
+    result = page.evaluate(
+        """async reject => {
+            const home = App.routes['/'];
+            const render = home.render;
+            let release, mounted = false;
+            const hold = new Promise(resolve => { release = resolve; });
+            home.render = async () => {
+                const html = await render();
+                await hold;
+                if (reject) throw new Error('late overview');
+                return html;
+            };
+            home.mount = () => { mounted = true; };
+            const first = App.navigate('#/');
+            await App.navigate('#/iif');
+            const status = document.querySelector('#status-text').textContent;
+            release();
+            await first;
+            return [location.hash, !!document.querySelector('#qbcsv-file-input'),
+                    document.querySelector('#status-text').textContent === status, mounted];
+        }""",
+        reject,
+    )
+    assert result == ["#/iif", True, True, False]
+
+
+def test_abandoned_document_cannot_open_over_another_page(portfolio_page):
+    result = portfolio_page.evaluate("""async () => {
+        let release, opened = false;
+        InvoicesPage.render = () => new Promise(resolve => { release = resolve; });
+        InvoicesPage.view = () => { opened = true; };
+        const first = App.navigate('#/invoices/1');
+        await App.navigate('#/iif');
+        release('<p>Old invoice list</p>');
+        await first;
+        // A document route normally opens its dialog on the next task.
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return [opened, App._dialogUnder, !!document.querySelector('#qbcsv-file-input')];
+    }""")
+    assert result == [False, None, True]
+
+
+def test_refresh_cannot_replace_a_new_portfolio_page(portfolio_page):
+    result = portfolio_page.evaluate("""async () => {
+        let release;
+        const render = PortfolioPage.render;
+        PortfolioPage.render = () => new Promise(resolve => { release = resolve; });
+        const first = PortfolioPage.refresh();
+        PortfolioPage.render = render;
+        await App.navigate('#/portfolio/activity');
+        const page = document.querySelector('#page-content');
+        const activity = page.innerHTML;
+        release('<p>Old overview</p>');
+        await first;
+        return [activity.includes('Imported bank activity'), page.innerHTML === activity];
+    }""")
+    assert result == [True, True]
+
+
+@pytest.mark.parametrize("target", ["#/", "#/portfolio/setup", "refresh"])
+def test_late_context_cannot_replace_newer_portfolio_data(portfolio_page, target):
+    result = portfolio_page.evaluate(
+        """async target => {
+            const request = PortfolioPage.request;
+            let release;
+            PortfolioPage.request = function (path) {
+                // Hold the first context. Later requests use the real book.
+                this.request = request;
+                return new Promise(resolve => { release = resolve; });
+            };
+            const first = App.navigate('#/');
+            if (target === 'refresh') await PortfolioPage.refresh();
+            else await App.navigate(target);
+            const page = document.querySelector('#page-content');
+            const root = page.firstElementChild;
+            const context = PortfolioPage.context;
+            release({...context, open_review_count: 999999});
+            await first;
+            return [PortfolioPage.context === context, root === page.firstElementChild];
+        }""",
+        target,
+    )
+    assert result == [True, True]
+
+
 def test_late_report_cannot_replace_a_new_date_edit(portfolio_page, portfolio):
     page = portfolio_page
     page.evaluate(

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "bbre",
-  "version": "2.35.0",
+  "version": "2.35.1",
   "description": "Compare financial statements, trace fund shortages, review payee payments and reconcile local BalancedBooksRE accounts on Mac.",
   "author": {
     "name": "BalancedBooksRE"

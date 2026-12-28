@@ -1,8 +1,8 @@
 # BalancedBooksRE
 
-BalancedBooksRE **2.35.0** is a Mac accounting application for real-estate portfolios. Its primary interface is the local BBRE plugin in ChatGPT Desktop and Codex. [Release notes and upgrade instructions](docs/releases/2.35.0.md) · [BBRE plugin](plugins/bbre) · [Accounting guide](BALANCEDBOOKSRE.md)
+BalancedBooksRE **2.35.1** is a Mac accounting application for real-estate portfolios. Its primary interface is the local BBRE plugin in ChatGPT Desktop and Codex. [Release notes and upgrade instructions](docs/releases/2.35.1.md) · [BBRE plugin](plugins/bbre) · [Accounting guide](BALANCEDBOOKSRE.md)
 
-This release speeds up large registers and reports, adds a quick company identity check and offers a [verified compact copy](docs/portfolio-proof-storage.md) for SQLite companies. The Mac app and plugin use the same ledger.
+Movement checks now show why a bank opening or a pair of card corrections was excluded. Provisional settlement adjustments remain visible for accounting review. The Mac app and plugin read the same ledger. The [verified compact copy](docs/portfolio-proof-storage.md) remains available separately.
 
 The original upstream documentation follows.
 

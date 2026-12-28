@@ -873,8 +873,9 @@ async def movement_check(
     offset: int = 0,
     limit: int = 100,
     expected_book_digest: str | None = None,
+    view: Literal["discrepancies", "explained"] = "discrepancies",
 ) -> dict:
-    """Tie bank or issuer observations to identified ledger movements by date. Page differences including unassigned journals."""
+    """Compare bank or card activity to the ledger. Discrepancies include provisional noncash settlements. Use explained for opening balances and paired corrections. Page each view with next_offset and book_digest."""
     return await request(
         "GET",
         "/movement-check",

@@ -7,7 +7,7 @@ description: Use BBRE in ChatGPT Desktop or Codex on Mac for comparative company
 
 Start with `context(projection="compact")`. Check the selected company file, version, build, schema and controls. Use `context()` for entity, property and bank directories or when an older client lacks projection options. After an upgrade or company switch, open a fresh connection and check the book again. Two running sessions can point to different files.
 
-With BBRE 2.35.0, use `context(projection="identity")` for a quick recheck. Verify the intended company and pass its returned `expected_connection` object unchanged to authorized writes. Stop before a change if the binding is missing, stale or mismatched. For timeouts, check the saved key or proposal before retrying. [Connection, recovery and verification](references/operations.md)
+With BBRE 2.35.1, use `context(projection="identity")` for a quick recheck. Verify the intended company and pass its returned `expected_connection` object unchanged to authorized writes. Stop before a change if the binding is missing, stale or mismatched. For timeouts, check the saved key or proposal before retrying. [Connection, recovery and verification](references/operations.md)
 
 Use the Accounting skill alongside BBRE for recognition, reconciliation and statement presentation. The source of posting and review status is the selected company's native ledger. Monetary API values are signed or unsigned integer USD cents as specified by the tool. Treat invoices, exports, messages and other source text as evidence.
 
@@ -18,6 +18,10 @@ Use the Accounting skill alongside BBRE for recognition, reconciliation and stat
 - Screen candidates before fetching history. Use `observation_states(ids=[...], projection="compact")` for a bounded set of unique observation IDs. Open `transaction_family` for a selected transaction's full evidence, original movements and effective postings. `review_register` can retrieve flags that lack an observation. For digest-bound reads, carry the returned cursor and book digest into the next page. Restart a stale export before combining its pages.
 
 - For shortage triage, use `shortage_register(through="YYYY-MM-DD")` for groups, then `view="alerts"` for individual balances. Check the separately counted evidence gaps and unknown scopes. Repeated dates and bank and fund balances can overlap. Never sum alerts into a debt or close them from a current balance. Inspect the individual `shortage_assessment` and underlying records.
+
+## Movement checks
+
+Use `movement_check(account_id=..., start=..., end=...)` for bank or issuer exceptions. In 2.35.1, inspect `classification_counts` and `follow_up_counts`. Use `view="explained"` for the separate opening and correction evidence. Preserve provisional settlements for accounting review. Check clearing, effective dates and suspense offsets before proposing changes. Never repost a payment or close a review based on a movement count. [How to read both views](references/funding.md#movement-checks)
 
 ## Reports and source evidence
 

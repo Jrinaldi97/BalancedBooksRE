@@ -228,10 +228,11 @@ def test_the_customer_pages_invoice_and_payment_rows_carry_links():
     assert 'onclick="${hop(`#/invoices/${i.id}`)}"' in src
     assert 'onclick="${hop(`#/payments/${p.id}`)}"' in src
     assert "PaymentsPage.view(${p.id})" not in src
-    # and the page's render puts the focus back on it
+    # The page's render puts focus back only while its document is current.
     assert (
-        "if (history.state && history.state.focus) setTimeout(() => ReportsPage._refocusRow($('#modal-body')), 0);"
-        in _src("app.js")
+        "if (history.state && history.state.focus) setTimeout(() => {\n"
+        "                        if (navigation === App._navigationId) ReportsPage._refocusRow($('#modal-body'));\n"
+        "                    }, 0);" in _src("app.js")
     )
 
 

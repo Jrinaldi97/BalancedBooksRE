@@ -1,4 +1,13 @@
 {
+  "2.35.1": {
+    "title": "BalancedBooksRE explains opening balances and card corrections",
+    "items": [
+      "Ask BBRE to explain which card corrections cancel and which statement supports an opening balance.",
+      "See provisional settlement adjustments separately from the original payment. Check the remaining classifications before changing the books.",
+      "Switch pages while a report loads. The previous page will no longer replace the one you selected.",
+      "Reconnect ChatGPT or Codex after updating to use both movement views. This report leaves postings and review decisions unchanged."
+    ]
+  },
   "2.35.0": {
     "title": "Faster BalancedBooksRE registers and verified company copies",
     "items": [

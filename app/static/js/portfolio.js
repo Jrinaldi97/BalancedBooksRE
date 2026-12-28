@@ -14,17 +14,30 @@ const PortfolioPage = {
     table(headers,rows,empty='No records in this view.') {
         return `<div class="re-table-wrap"><table class="re-table"><thead><tr>${headers.map(h=>`<th scope="col">${this.esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.length?rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join(''):`<tr><td colspan="${headers.length}" class="re-empty">${this.esc(empty)}</td></tr>`}</tbody></table></div>`;
     },
-    async render() {
+    renderGuard() {
+        // Both the sidebar and the filters can replace a pending page.
+        const navigation = App._navigationId, epoch = this.refreshEpoch;
+        return () => navigation === App._navigationId && epoch === this.refreshEpoch;
+    },
+    async render(current = this.renderGuard()) {
         // A filter or sidebar navigation already requests the selected dates.
         clearTimeout(this.dateTimer);
-        this.context=await this.request('/portfolio/context');
-        const s=this.state,c=this.context;
-        let body='';
-        if(s.tab==='overview') body=await this.overview();
-        if(s.tab==='activity') body=await this.activity();
-        if(s.tab==='review') body=await this.reviews();
-        if(s.tab==='reports') body=await this.reports();
-        if(s.tab==='setup') body=this.setup();
+        const s = this.state;
+        let c, body = '';
+        try {
+            c = await this.request('/portfolio/context');
+            if (!current()) return App._stalePage;
+            this.context = c;
+            if (s.tab === 'overview') body = await this.overview();
+            else if (s.tab === 'activity') body = await this.activity();
+            else if (s.tab === 'review') body = await this.reviews(current);
+            else if (s.tab === 'reports') body = await this.reports(current);
+            else if (s.tab === 'setup') body = this.setup();
+        } catch (error) {
+            if (current()) throw error;
+            return App._stalePage;
+        }
+        if (!current()) return App._stalePage;
         return `<section class="re-workspace"><div class="re-heading"><div><p class="re-eyebrow">BALANCEDBOOKSRE · YOUR PORTFOLIO</p><h2>All your books. One clear view.</h2><p>Bank-based accounting, with every entity kept distinct.</p></div>
             <div class="re-report-tools"><button class="btn" type="button" onclick="PortfolioRegisters.find()" aria-keyshortcuts="Meta+K Control+K">Find <span aria-hidden="true">${App.isMac()?'⌘K':'Ctrl+K'}</span></button>
             <button class="btn btn-primary" onclick="PortfolioPage.importForm()">Import bank data</button></div></div>
@@ -67,12 +80,13 @@ const PortfolioPage = {
     },
     async change(key,value) {this.offset=0;this.reviewOffset=0;if(key==='entity_id')this.state.bank_id='';this.state[key]=value;await this.refresh();},
     async refresh() {
-        const epoch = this.refreshEpoch = (this.refreshEpoch||0)+1;
+        this.refreshEpoch = (this.refreshEpoch||0)+1;
+        const current = this.renderGuard();
         const page = document.querySelector('#page-content');
         try {
-            const html=await this.render();
-            if (epoch===this.refreshEpoch && page.querySelector('.re-workspace')) page.innerHTML=html;
-        } catch(e) { if (epoch===this.refreshEpoch) this.notice(e.message); }
+            const html=await this.render(current);
+            if (current() && page.querySelector('.re-workspace')) page.innerHTML=html;
+        } catch(e) { if (current()) this.notice(e.message); }
     },
     notice(message) {const node=document.querySelector('#re-notice');if(node){node.textContent=message;node.className='re-notice';}},
     async overview() {
@@ -112,11 +126,12 @@ const PortfolioPage = {
         this.reviewOffset=offset;
         this.refresh();
     },
-    async reviews() {
+    async reviews(current = this.renderGuard()) {
         const limit=50;
         const p=new URLSearchParams({limit,status:'open',offset:this.reviewOffset||0});
         if (this.state.entity_id) p.set('entity_id',this.state.entity_id);
         let d=await this.request('/portfolio/records/reviews?'+p);
+        if (!current()) return '';
         // Resolving the last item on a page may leave that page empty.
         if (d.offset && !d.rows.length) {
             this.reviewOffset=0;
@@ -183,10 +198,10 @@ const PortfolioPage = {
             </div><p>${this.esc(report.scope_label)} · ${this.esc(report.basis_label)}</p>
             <p class="re-note">Financial statements use all accounts in scope. The bank account filter applies to Overview and Bank activity.</p>`;
     },
-    async reports() {
+    async reports(current = this.renderGuard()) {
         const params = this.reportParams(), compare = Boolean(this.comparison);
         const report = await this.request((compare ? '/portfolio/statement-pack?' : '/portfolio/statements?') + params);
-        if (this.state.tab !== 'reports' || String(params) !== String(this.reportParams())) return '';
+        if (!current() || this.state.tab !== 'reports' || String(params) !== String(this.reportParams())) return '';
         this.lastReport = report;
         this.reportQuery = params;
         const tools = this.reportTools(report,compare);

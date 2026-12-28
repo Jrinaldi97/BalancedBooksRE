@@ -124,22 +124,29 @@ const App = {
     // in the dialog once the page is in place. One that cannot be opened
     // (gone since the link was made) says so over the list.
     async withDocument(list, open) {
+        const navigation = App._navigationId;
         const html = await list();
         setTimeout(() => {
+            if (navigation !== App._navigationId) return;
             // the dialog about to open is the address's own, over the list
             // (App.dialogClosed)
             App._dialogUnder = App.pageUnder(location.hash);
             Promise.resolve().then(open)
                 .then(() => {
+                    if (navigation !== App._navigationId) return;
                     // the dialog's address is the bar's: Back stays live over
                     // it (App.editingDialog); and Back to a page left by one
                     // of its row links (a customer's page, an invoice) puts
                     // focus back on the link, as a report's row has it, once
                     // the dialog's own first focus has gone by
                     App.dialogAddressed();
-                    if (history.state && history.state.focus) setTimeout(() => ReportsPage._refocusRow($('#modal-body')), 0);
+                    if (history.state && history.state.focus) setTimeout(() => {
+                        if (navigation === App._navigationId) ReportsPage._refocusRow($('#modal-body'));
+                    }, 0);
                 })
-                .catch(err => toast(err.message || 'Could not open this document', 'error'));
+                .catch(err => {
+                    if (navigation === App._navigationId) toast(err.message || 'Could not open this document', 'error');
+                });
         }, 0);
         return html;
     },
@@ -406,10 +413,15 @@ const App = {
         return { path, query };
     },
 
+    _navigationId: 0,
+    _stalePage: Symbol('page superseded by a refresh'),
     async navigate(hash) {
         // the way back to the entry a declined move left (App.stayPut):
         // the page is still that entry's, nothing to render
         if (App._stay) { App._stay = false; App.addressShown(); return; }
+        // A slow page can finish after the next one, even on a refresh
+        // of the same address. Only the latest navigation may paint.
+        const navigation = ++App._navigationId;
         if (App._pageCleanup) { App._pageCleanup(); App._pageCleanup = null; }
         // A dialog open over the page left (a report, a document) does not
         // stay over the page gone to: browser Back from an open report
@@ -485,6 +497,7 @@ const App = {
 
         try {
             const html = await route.render(param, query);
+            if (navigation !== App._navigationId || html === App._stalePage) return;
             if (adminOnly()) return showAdminOnly();
             $('#page-content').innerHTML = html;
             App.setStatus(`${route.label} — Ready`);
@@ -494,6 +507,7 @@ const App = {
             // goes back on the row, as a report's rows have it (W-7)
             if (history.state && history.state.focus) ReportsPage._refocusRow($('#page-content'));
         } catch (err) {
+            if (navigation !== App._navigationId) return;
             if (adminOnly()) return showAdminOnly();
             // Server-side detail (err.message and stack) goes to console
             // for devs; the DOM gets a clean user-facing error with a

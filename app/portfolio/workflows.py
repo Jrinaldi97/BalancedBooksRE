@@ -74,6 +74,7 @@ CATALOGS = {
         ],
         "read_tools": [
             "card_state",
+            "movement_check",
             "bank_accounts",
             "payee_register",
             "books_check",
