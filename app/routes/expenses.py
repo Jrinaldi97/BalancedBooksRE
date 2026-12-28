@@ -17,6 +17,7 @@ from app.schemas.expenses import ExpenseCreate, ExpenseResponse
 from app.services.accounting import create_journal_entry, reversing_lines
 from app.services.bank_posting import assert_not_reconciled, release_statement_links
 from app.services.closing_date import check_closing_date
+from app.services.voids import voided_transaction_ids as _void_ids
 
 router = APIRouter(prefix="/api/expenses", tags=["expenses"])
 
@@ -25,21 +26,6 @@ VOID_SOURCE_TYPE = "expense_void"
 
 # Accounts an expense can be paid from: cash on hand or credit extended.
 PAID_FROM_TYPES = ("asset", "liability")
-
-
-def _void_ids(db: Session, txn_ids: list[int]) -> set[int]:
-    """Ids of expenses that already have a reversing entry posted."""
-    if not txn_ids:
-        return set()
-    rows = (
-        db.query(Transaction.source_id)
-        .filter(
-            Transaction.source_type == VOID_SOURCE_TYPE,
-            Transaction.source_id.in_(txn_ids),
-        )
-        .all()
-    )
-    return {r[0] for r in rows}
 
 
 def _serialize(

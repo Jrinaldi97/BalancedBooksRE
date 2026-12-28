@@ -2,8 +2,9 @@
 
 from collections import defaultdict
 from app.models.accounts import Account
-from app.models.transactions import TransactionLine
+from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
+from app.portfolio.schemas import MAX_ID
 from app.portfolio.service import cents, values, get, fail
 
 PL = {"income", "expense", "cogs"}
@@ -58,10 +59,38 @@ def _lookup(db, model, ids, *columns):
     return result
 
 
-def statements(
-    db, start, end, entity_ids=None, property_id=None, basis="accrual", group_id=None
+def statement_rows(
+    db,
+    start,
+    end,
+    entity_ids=None,
+    property_id=None,
+    basis="accrual",
+    group_id=None,
+    *,
+    account_id=None,
 ):
+    """Shared period projection for statements and account drill-downs.
+
+    Resolve group membership and eliminations before showing the effective
+    account balance. A specific account filter also applies to group entries.
+    """
     read_snapshot(db)
+    if (
+        property_id is not None
+        and property_id <= 0
+        or group_id is not None
+        and group_id <= 0
+    ):
+        fail("report_scope", "Property and reporting group IDs must be positive")
+    if entity_ids is not None and not entity_ids:
+        fail("report_scope", "Select at least one entity or omit the entity filter")
+    if entity_ids and any(
+        type(i) is not int or not 1 <= i <= MAX_ID for i in entity_ids
+    ):
+        fail("report_scope", "Choose valid entity IDs within the database range")
+    if entity_ids and len(set(entity_ids)) != len(entity_ids):
+        fail("report_scope", "Select each reporting entity only once")
     if basis not in ("accrual", "modified_cash_bank_posting"):
         fail("report_basis", "Unsupported financial statement basis")
     if start > end:
@@ -82,6 +111,8 @@ def statements(
             x.entity_id
             for x in db.query(m.GroupMember).filter_by(group_id=report_group.id)
         ]
+        if not entity_ids:
+            fail("group_scope", "The reporting group has no members")
     if entity_ids:
         _lookup(db, m.Entity, entity_ids)
         selected = entity_ids
@@ -90,7 +121,21 @@ def statements(
     members = set(selected)
     if property_id:
         get(db, m.Property, property_id)
-    rows = ledger(db, end, selected, property_id, basis=basis)
+    if account_id is not None:
+        account = get(db, m.AccountScope, account_id)
+        if account.entity_id not in members:
+            fail("report_scope", "The selected account is outside the reporting scope")
+    # A property can hold just one side of a reciprocal advance. Decide
+    # which pairs belong to it before narrowing to a single account.
+    segment = bool(property_id and len(selected) > 1)
+    rows = ledger(
+        db,
+        end,
+        selected,
+        property_id,
+        account_id=None if segment else account_id,
+        basis=basis,
+    )
     elimination_rows = []
     if len(selected) > 1:
         custody = _lookup(
@@ -111,6 +156,7 @@ def statements(
             (fund.beneficiary_id for fund in custody.values()),
             m.Party.entity_id,
         )
+        candidates = defaultdict(list)
         for row in rows:
             eliminate = (
                 row["role"] in ("due_from", "due_to")
@@ -124,7 +170,26 @@ def statements(
                 eliminate = (
                     fund.holder_entity_id in members and party.entity_id in members
                 )
-            if eliminate:
+            if not eliminate:
+                continue
+            if segment:
+                if row["role"] in ("due_from", "due_to"):
+                    pair = (row["entity_id"], row["counterparty_id"])
+                    if row["role"] == "due_to":
+                        pair = pair[::-1]
+                    key = ("intercompany", *pair, row.get("item"))
+                else:
+                    key = ("custody", row["fund_id"])
+                candidates[(row["event_id"], row["date"], *key)].append(row)
+            else:
+                candidates[None].append(row)
+        for pair_rows in candidates.values():
+            if segment and (
+                len({r["role"] for r in pair_rows}) != 2
+                or sum(r["debit_cents"] - r["credit_cents"] for r in pair_rows)
+            ):
+                continue
+            for row in pair_rows:
                 eliminated = {
                     **row,
                     "debit_cents": row["credit_cents"],
@@ -134,17 +199,29 @@ def statements(
                 }
                 elimination_rows.append(eliminated)
         rows += elimination_rows
+    if segment and account_id is not None:
+        rows = [r for r in rows if r["account_id"] == account_id]
+        elimination_rows = [
+            r for r in elimination_rows if r["account_id"] == account_id
+        ]
     group_adjustments = []
     group_cash_events = set()
     if report_group:
-        for adjustment in db.query(m.GroupAdjustment).filter(
-            m.GroupAdjustment.group_id == report_group.id, m.GroupAdjustment.date <= end
+        for adjustment in (
+            db.query(m.GroupAdjustment)
+            .order_by(m.GroupAdjustment.id)
+            .filter(
+                m.GroupAdjustment.group_id == report_group.id,
+                m.GroupAdjustment.date <= end,
+            )
         ):
             if adjustment.basis not in ("both", basis):
                 continue
             group_adjustments.append(values(adjustment))
             group_cash_events.update(adjustment.cash_flow_event_ids)
             for ln in adjustment.lines:
+                if account_id is not None and ln["account_id"] != account_id:
+                    continue
                 acct = get(db, Account, ln["account_id"])
                 sc = get(db, m.AccountScope, acct.id)
                 rows.append(
@@ -161,6 +238,117 @@ def statements(
                         "reason": adjustment.reason,
                     }
                 )
+    return (
+        rows,
+        selected,
+        report_group,
+        elimination_rows,
+        group_adjustments,
+        group_cash_events,
+    )
+
+
+def before_period(row, start_iso):
+    return row["date"] < start_iso or (row["opening"] and row["date"] == start_iso)
+
+
+def _settlement_accounts(db, event_ids, through, *, include_cards=False):
+    """Trace each event to its posted settlement accounts across the full event.
+
+    A suspense correction may only post to noncash accounts. Follow the
+    correction and dated line links back to the physical entries. Never infer
+    a specific bank from a shared amount, a memo or an unverified source ID.
+    """
+    roles = ("bank", "cash_equivalent")
+    if include_cards:
+        roles += ("credit_card",)
+    parents = {}
+    pending = set(event_ids)
+    while pending:
+        links = _lookup(db, m.Event, pending, m.Event.corrects_id)
+        parents.update((key, row.corrects_id) for key, row in links.items())
+        pending = {
+            r.corrects_id for r in links.values() if r.corrects_id
+        } - parents.keys()
+    cash = defaultdict(dict)
+    keys = sorted(parents)
+    for start in range(0, len(keys), 500):
+        batch = keys[start : start + 500]
+        for model in (m.JournalScope, m.CashClassification, m.LineAllocation):
+            relation = (
+                model.transaction_id == TransactionLine.transaction_id
+                if model is m.JournalScope
+                else model.line_id == TransactionLine.id
+            )
+            query = (
+                db.query(
+                    model.event_id, TransactionLine.account_id, m.AccountScope.role
+                )
+                .select_from(model)
+                .join(TransactionLine, relation)
+                .join(
+                    m.AccountScope,
+                    m.AccountScope.account_id == TransactionLine.account_id,
+                )
+                .join(Transaction, Transaction.id == TransactionLine.transaction_id)
+                .filter(
+                    model.event_id.in_(batch),
+                    m.AccountScope.role.in_(roles),
+                    Transaction.date <= through,
+                )
+            )
+            if model is not m.JournalScope:
+                query = query.filter(model.date <= through)
+            for key, account_id, role in query.distinct():
+                cash[key][account_id] = role
+    linked = {}
+    for key in event_ids:
+        source = key
+        seen = set()
+        while source and source not in seen:
+            if source in cash:
+                linked.setdefault(key, {}).update(cash[source])
+            seen.add(source)
+            source = parents[source]
+    return linked
+
+
+def _mixed_source_events(db, event_ids, through):
+    """Check asset and debt roles outside this scope without returning their lines."""
+    debt, assets = set(), set()
+    keys = sorted(event_ids)
+    for start in range(0, len(keys), 500):
+        roles = (
+            db.query(m.JournalScope.event_id, m.AccountScope.role)
+            .select_from(m.JournalScope)
+            .join(Transaction, Transaction.id == m.JournalScope.transaction_id)
+            .join(TransactionLine, TransactionLine.transaction_id == Transaction.id)
+            .join(
+                m.AccountScope, m.AccountScope.account_id == TransactionLine.account_id
+            )
+            .filter(
+                m.JournalScope.event_id.in_(keys[start : start + 500]),
+                m.AccountScope.role.in_(("debt", "fixed_asset", "project")),
+                Transaction.date <= through,
+            )
+        )
+        for key, role in roles.distinct():
+            (debt if role == "debt" else assets).add(key)
+    return debt & assets
+
+
+def statements(
+    db, start, end, entity_ids=None, property_id=None, basis="accrual", group_id=None
+):
+    (
+        rows,
+        selected,
+        report_group,
+        elimination_rows,
+        group_adjustments,
+        group_cash_events,
+    ) = statement_rows(db, start, end, entity_ids, property_id, basis, group_id)
+    members = set(selected)
     issues = []
     balances = defaultdict(int)
     begin = defaultdict(int)
@@ -168,9 +356,11 @@ def statements(
     meta = {}
     flow = defaultdict(int)
     noncash = []
+    mixed_financing = []
+    source_events = set()
     start_iso = start.isoformat()
-    # Most bank rows need only the event kind. Read one scalar JSON path
-    # for the reciprocal entity, without fetching evidence or rationale.
+    # A segment transfer is internal only when its reciprocal bank leg is
+    # also in that segment as of this cutoff. Fetch no evidence or rationale.
     classifications = _lookup(
         db,
         m.Event,
@@ -178,18 +368,40 @@ def statements(
             r.get("classification_event_id", r["event_id"])
             for r in rows
             if r["role"] in ("bank", "cash_equivalent")
-            and r["date"] >= start_iso
-            and not (r["opening"] and r["date"] == start_iso)
+            and (property_id or not before_period(r, start_iso))
+            and r["event_id"] > 0
         ),
         m.Event.kind,
         m.Event.source["counterparty_entity_id"].label("counterparty"),
+        m.Event.source["observation_id"].label("observation"),
+        m.Event.source["paired_observation_id"].label("paired"),
+    )
+    transfers = (
+        {
+            ev.observation: ev.paired
+            for ev in classifications.values()
+            if ev.kind == "transfer" and ev.observation and ev.paired
+        }
+        if property_id
+        else {}
     )
     for row in rows:
+        for ident in (
+            row["event_id"],
+            row.get("allocation_event_id"),
+            row.get("classification_event_id"),
+        ):
+            if ident and ident > 0:
+                source_events.add(ident)
+        if row["virtual"] and row["role"] in ("bank", "cash_equivalent"):
+            issues.append(
+                "Cash includes a virtual basis adjustment. Compare physical bank activity separately."
+            )
         key = row["account_id"]
         value = row["debit_cents"] - row["credit_cents"]
         meta[key] = row
         balances[key] += value
-        if row["date"] < start_iso or (row["opening"] and row["date"] == start_iso):
+        if before_period(row, start_iso):
             begin[key] += value
         else:
             period[key] += value
@@ -199,15 +411,24 @@ def statements(
                 )
             if row["role"] in ("bank", "cash_equivalent"):
                 group = row.get("cash_flow")
-                event = classifications[
+                event = classifications.get(
                     row.get("classification_event_id", row["event_id"])
-                ]
+                )
                 if (
-                    event.kind == "transfer"
+                    event is not None
+                    and event.kind == "transfer"
                     and event.counterparty in members
                     and len(selected) > 1
                 ):
-                    group = "internal"
+                    if not property_id or (
+                        event.observation
+                        and transfers.get(event.paired) == event.observation
+                    ):
+                        group = "internal"
+                    else:
+                        issues.append(
+                            "A transfer counterpart falls outside this property or the reporting cutoff. Its posted cash classification is retained. Review timing before comparing segments."
+                        )
                 if row["event_id"] in group_cash_events:
                     group = "internal"
                 if group == "internal":
@@ -288,11 +509,47 @@ def statements(
     for row in rows:
         if start_iso <= row["date"] and not row["opening"] and not row["virtual"]:
             events[row["event_id"]].append(row)
+    candidates = {
+        i
+        for i, lines in events.items()
+        if any(line["role"] in ("fixed_asset", "project", "debt") for line in lines)
+    }
+    cash_linked = _settlement_accounts(db, candidates, end)
+    mixed = {
+        key
+        for key in cash_linked
+        if any(r["role"] == "debt" for r in events[key])
+        and any(r["role"] in ("fixed_asset", "project") for r in events[key])
+    }
+    if property_id or entity_ids or report_group:
+        # The debt may be general company activity even when both the purchase
+        # and down payment are assigned to a property, or vice versa.
+        visible_cash = {
+            key
+            for key, lines in events.items()
+            if any(r["role"] in ("bank", "cash_equivalent") for r in lines)
+        }
+        outside = _mixed_source_events(
+            db, (visible_cash | cash_linked.keys()) - mixed, end
+        )
+        partial = outside | (mixed - visible_cash)
+        mixed.update(outside)
+        if partial:
+            issues.append(
+                "Some mixed financing entries have linked cash, asset or debt lines outside this scope. "
+                "Review the complete events before interpreting the selected lines."
+            )
     for ident, lines in events.items():
-        if not any(x["role"] in ("bank", "cash_equivalent") for x in lines) and any(
-            x["role"] in ("fixed_asset", "project", "debt") for x in lines
-        ):
+        if ident in candidates and ident not in cash_linked:
             noncash.append({"event_id": ident, "lines": lines})
+        elif ident in mixed:
+            mixed_financing.append({"event_id": ident, "lines": lines})
+    if mixed_financing:
+        issues.append(
+            f"Review {len(mixed_financing)} cash-linked asset and debt "
+            f"{'event' if len(mixed_financing) == 1 else 'events'} for mixed financing. "
+            "No noncash split is inferred."
+        )
 
     def account_rows(source, types):
         return [
@@ -336,6 +593,7 @@ def statements(
             if adjusted[ln["account_id"]].account_type.value in PL:
                 difference -= ln["debit_cents"] - ln["credit_cents"]
         if difference:
+            source_events.add(adjustment.event_id)
             basis_bridge.append(
                 {
                     "event_id": adjustment.event_id,
@@ -375,10 +633,14 @@ def statements(
     )
     if property_id:
         management_query = management_query.filter_by(property_id=property_id)
-    management_net = sum(
-        x.amount_cents
-        for x in management_query.with_entities(m.ManagementAllocation.amount_cents)
-    )
+    management_net = 0
+    for ident, amount in management_query.with_entities(
+        m.ManagementAllocation.event_id, m.ManagementAllocation.amount_cents
+    ).yield_per(512):
+        # A correction can supply a settlement allocation for the original
+        # bank date even when its journal falls outside this reporting period.
+        source_events.add(ident)
+        management_net += amount
     checks = {
         "balance_sheet_difference_cents": assets - liabilities - equity,
         "equity_rollforward_difference_cents": equity
@@ -432,6 +694,7 @@ def statements(
             "net_change_cents": sum(flow.values()),
             "ending_cents": cash_end,
             "noncash_events": noncash,
+            "mixed_financing_events": mixed_financing,
         },
         "checks": checks,
         "basis_reconciliation": {
@@ -453,7 +716,7 @@ def statements(
             )
         ),
         "eliminations": elimination_rows,
-        "source_event_ids": sorted({r["event_id"] for r in rows if r["event_id"] > 0}),
+        "source_event_ids": sorted(source_events),
         "group_id": group_id,
         "group_adjustments": group_adjustments,
         "policies": [
@@ -467,9 +730,73 @@ def statements(
     }
 
 
+def _bank_allocations(db, allocations, bank_id, end):
+    """Partition signed management allocations before narrowing to a bank.
+
+    Management allocations carry their own property and settlement date.
+    A bank filter cannot assign a whole shared event to each of its banks.
+    """
+    sources = _settlement_accounts(
+        db, {a.event_id for a in allocations}, end, include_cards=True
+    )
+    selected = []
+    ambiguous = []
+    by_source = {
+        role: dict(allocation_count=0, net_cents=0)
+        for role in ("bank", "credit_card", "cash_equivalent", "ambiguous", "unlinked")
+    }
+    for allocation in allocations:
+        accounts = sources.get(allocation.event_id)
+        if not accounts:
+            role = "unlinked"
+        elif len(accounts) > 1:
+            role = "ambiguous"
+            if bank_id in accounts:
+                ambiguous.append(allocation.event_id)
+        else:
+            role = next(iter(accounts.values()))
+            if bank_id in accounts:
+                selected.append(allocation)
+        by_source[role]["allocation_count"] += 1
+        by_source[role]["net_cents"] += allocation.amount_cents
+
+    events = sorted(set(ambiguous))
+    return selected, dict(
+        bank_id=bank_id,
+        selected_allocation_count=len(selected),
+        selected_net_cents=sum(a.amount_cents for a in selected),
+        ambiguous_allocation_count=len(ambiguous),
+        ambiguous_event_count=len(events),
+        ambiguous_event_ids=events[:100],
+        more_ambiguous_events=len(events) > 100,
+        before_bank_filter=dict(
+            allocation_count=len(allocations),
+            net_cents=sum(bucket["net_cents"] for bucket in by_source.values()),
+            by_source=by_source,
+            scope=(
+                "Signed management allocations for the selected dates, entity and property before "
+                "filtering by bank. Each allocation appears once. Bank includes all single-bank sources. "
+                "Ambiguous means multiple settlement accounts. Unlinked means no supported account link."
+            ),
+        ),
+    )
+
+
 def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
     read_snapshot(db)
-    ids = [entity_id] if entity_id else None
+    if start > end:
+        fail("date_range", "Report end precedes start")
+    if entity_id is not None:
+        get(db, m.Entity, entity_id)
+    if property_id is not None:
+        get(db, m.Property, property_id)
+    if bank_id is not None:
+        bank = get(db, m.AccountScope, bank_id)
+        if bank.role != "bank" or (
+            entity_id is not None and entity_id != bank.entity_id
+        ):
+            fail("report_scope", "Choose a bank account in the selected scope")
+    ids = [entity_id] if entity_id is not None else None
     rows = ledger(db, end, ids, property_id, bank_id)
     balances = defaultdict(int)
     meta = {}
@@ -498,9 +825,28 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         m.ManagementAllocation.amount_cents,
         m.ManagementAllocation.event_id,
     ).all()
-    if bank_id:
-        event_ids = {r["event_id"] for r in rows}
-        allocations = [a for a in allocations if a.event_id in event_ids]
+    note = "Bank cash counts physical banks once. Beneficiary holdings and Due From are not additional bank cash."
+    bank_scope = None
+    if not bank_id:
+        note += " Management income and expenses include all recorded allocations in scope, including card activity and entries without a supported settlement account. Verify bank movements separately."
+    else:
+        allocations, bank_scope = _bank_allocations(db, allocations, bank_id, end)
+        note += " Management totals include allocations linked uniquely to this bank."
+        ambiguous = bank_scope["ambiguous_allocation_count"]
+        if ambiguous:
+            note += (
+                f" Excluded {ambiguous} {'allocation' if ambiguous == 1 else 'allocations'} "
+                "linked to multiple settlement accounts. Review the source events before attributing amounts to a bank."
+            )
+        unlinked = bank_scope["before_bank_filter"]["by_source"]["unlinked"][
+            "allocation_count"
+        ]
+        if unlinked:
+            note += (
+                f" Across this selection before filtering by bank, {unlinked} "
+                f"{'allocation lacks' if unlinked == 1 else 'allocations lack'} a supported settlement account link. "
+                "Single-bank totals exclude these amounts."
+            )
     accounts = _lookup(
         db, Account, (a.account_id for a in allocations), Account.account_type
     )
@@ -516,6 +862,7 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         "start": start.isoformat(),
         "end": end.isoformat(),
         "basis": "Bank-posting management",
+        "bank_scope": bank_scope,
         "bank_cash_cents": sum(balances.values()),
         "income_cents": sum(
             a.amount_cents
@@ -558,7 +905,7 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         ],
         "review_items": reviews,
         "review_count": reviewq.count(),
-        "note": "Bank cash counts physical banks once. Beneficiary holdings and Due From are not additional bank cash.",
+        "note": note,
     }
 
 

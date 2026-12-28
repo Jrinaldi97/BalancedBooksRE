@@ -28,26 +28,15 @@ from decimal import Decimal
 from typing import Iterable, Optional
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.accounts import Account
 from app.models.payments import Payment
 from app.models.transactions import Transaction, TransactionLine
 from app.services.control_accounts import MissingControlAccount
+from app.services.voids import not_voided, voided_transaction_ids
 
 ZERO = Decimal("0")
-
-# A reversal whose source_id is the id of the TRANSACTION it reverses (the
-# house void_document() convention and the journal's own void). A payment's
-# reversal points at the payment instead; Payment.is_voided says it.
-_VOIDS_KEYED_BY_TRANSACTION = (
-    "manual_void",
-    "bank_entry_void",
-    "deposit_void",
-    # a QuickBooks Online import posting reversed (services/qbo_documents.py)
-    "qbo_ledger_void",
-    "qbo_journal_void",
-)
 
 
 def uf_account_id(db: Session) -> Optional[int]:
@@ -75,15 +64,23 @@ def dead_transaction_ids(db: Session, txns: Iterable[Transaction]) -> set[int]:
         )
         if tid in ids
     }
-    dead |= {
-        sid
-        for (sid,) in db.query(Transaction.source_id).filter(
-            Transaction.source_type.in_(_VOIDS_KEYED_BY_TRANSACTION),
-            Transaction.source_id.isnot(None),
-        )
-        if sid in ids
-    }
+    dead |= voided_transaction_ids(db, ids)
     return dead
+
+
+def live_deposits(db: Session, date_from=None, date_to=None) -> list[Transaction]:
+    """CSV and IIF export only live deposits, even if a reversal is outside
+    the selected period (#1711). The ledger retains the entire history."""
+    q = (
+        db.query(Transaction)
+        .options(selectinload(Transaction.lines).joinedload(TransactionLine.account))
+        .filter(Transaction.source_type == "deposit", not_voided(Transaction.id))
+    )
+    if date_from:
+        q = q.filter(Transaction.date >= date_from)
+    if date_to:
+        q = q.filter(Transaction.date <= date_to)
+    return q.order_by(Transaction.date, Transaction.id).all()
 
 
 def _uf_rows(db: Session, uf_id: int) -> list[tuple[TransactionLine, Transaction]]:

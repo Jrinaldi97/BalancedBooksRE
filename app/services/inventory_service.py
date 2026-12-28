@@ -452,17 +452,22 @@ def reverse_sale(
 
 def current_valuation(db: Session) -> dict:
     """Return aggregate inventory valuation: total_value, item_count, low_stock_count."""
-    items = db.query(Item).filter(Item.track_inventory, Item.is_active).all()  # noqa
+    # Retiring an item does not remove its stock from the ledger (#1804).
+    items = db.query(Item).filter(Item.track_inventory).all()
     total_value = Decimal("0")
     item_count = 0
     low_stock = 0
     for it in items:
         qty = Decimal(str(it.quantity_on_hand or 0))
+        if not it.is_active and not qty:
+            continue
         avg = Decimal(str(it.avg_cost or 0))
         total_value += qty * avg
         item_count += 1
-        if Decimal(str(it.reorder_point or 0)) > 0 and qty <= Decimal(
-            str(it.reorder_point)
+        if (
+            it.is_active
+            and Decimal(str(it.reorder_point or 0)) > 0
+            and qty <= Decimal(str(it.reorder_point))
         ):
             low_stock += 1
     return {

@@ -9,6 +9,37 @@ from app.portfolio.reports import read_snapshot
 from app.portfolio.service import get, fail, scope, cents, digest
 
 
+def alert_scope(detail):
+    # Existing alerts encode their precise triggering scope in this fixed text.
+    # Refuse to guess from unrelated lines if older/free-form text differs.
+    match = re.fullmatch(
+        r"Actual bank activity leaves account (\d+)(?: fund (\d+))? with a shortage; verify coverage, opening balances and financing\. Obligations remain owed\.",
+        detail,
+    )
+    if match:
+        return int(match[1]), int(match[2]) if match[2] else None
+    return None
+
+
+def classify_shortage(
+    coverage_start, day, historical, original_balance, current, allocations
+):
+    # coverage_start establishes the supported start, not proof that every
+    # later statement is present or that an opening balance is correct.
+    coverage_known = coverage_start is not None and coverage_start <= day
+    if not coverage_known:
+        classification = "insufficient_source_coverage"
+    elif historical >= 0 and original_balance < 0 and allocations:
+        classification = "allocation_artifact_candidate"
+    elif historical < 0 and current >= 0:
+        classification = "historical_shortfall_later_nonnegative"
+    elif historical < 0:
+        classification = "unresolved_shortfall"
+    else:
+        classification = "no_end_of_day_shortfall"
+    return classification
+
+
 def shortage_assessment(db, review_id, through=None, corrective_event_ids=None):
     return _assess(db, review_id, through, corrective_event_ids)[0]
 
@@ -36,21 +67,15 @@ def _assess(db, review_id, through, corrective_event_ids):
     through = through or date.today()
     if through < event.date:
         fail("assessment_date", "Assessment cutoff precedes the original alert")
-    # Existing alerts encode their precise triggering scope in this fixed text.
-    # Refuse to guess from unrelated lines if older/free-form text differs.
-    match = re.fullmatch(
-        r"Actual bank activity leaves account (\d+)(?: fund (\d+))? with a shortage; verify coverage, opening balances and financing\. Obligations remain owed\.",
-        review.detail,
-    )
-    if not match:
+    ids = alert_scope(review.detail)
+    if ids is None:
         return {
             "review_id": review.id,
             "classification": "unknown_alert_scope",
             "read_only": True,
             "reason": "Original alert scope cannot be identified without guessing",
         }, None
-    account_id = int(match[1])
-    fund_id = int(match[2]) if match[2] else None
+    account_id, fund_id = ids
     bank = scope(db, account_id)
     if (
         bank.role != "bank"
@@ -92,21 +117,14 @@ def _assess(db, review_id, through, corrective_event_ids):
     legacy = legacy_allocation_candidates(
         db, account_id, fund_id, historical_rows, event
     )
-    # coverage_start establishes the supported start, not proof that every
-    # later statement is present or that an opening balance is correct.
-    coverage_known = (
-        bank.coverage_start is not None and bank.coverage_start <= event.date
+    classification = classify_shortage(
+        bank.coverage_start,
+        event.date,
+        historical,
+        original_balance,
+        current,
+        allocations,
     )
-    if not coverage_known:
-        classification = "insufficient_source_coverage"
-    elif historical >= 0 and original_balance < 0 and allocations:
-        classification = "allocation_artifact_candidate"
-    elif historical < 0 and current >= 0:
-        classification = "historical_shortfall_later_nonnegative"
-    elif historical < 0:
-        classification = "unresolved_shortfall"
-    else:
-        classification = "no_end_of_day_shortfall"
     later_receipts = [
         {
             "line_id": r["line_id"],

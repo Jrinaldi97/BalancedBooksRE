@@ -1,6 +1,7 @@
 """Authenticated portfolio API. Mounted under the existing session/token gate."""
 
 import json
+import os
 from typing import Literal
 from functools import lru_cache
 from datetime import date
@@ -21,9 +22,10 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.accounts import Account
 from app.portfolio import models as m, schemas as s, service as svc, reports
+from app.portfolio.workflows import CATALOGS, Workflow
 from app.portfolio.imports import parse_bank
 from app.portfolio import runtime
-from app.portfolio import operations
+from app.portfolio import operations, statement_pack
 from app.portfolio.payment_rails import PAYMENT_RAIL_OPTIONS
 
 router = APIRouter(prefix="/api/portfolio", tags=["BalancedBooksRE"])
@@ -105,10 +107,15 @@ def context(db: Session = Depends(get_db), projection: runtime.Projection = "ful
             "database_engine": db.get_bind().dialect.name,
             "upstream_base_version": UPSTREAM_BASE_VERSION,
             "app_version": __version__,
-            "upstream_reviewed_version": "2.32.4",
-            "upstream_reviewed_main": "efe56d58d7626a7aa4d4b7dd9e3784cbbb1272ab",
-            "upstream_reviewed_candidate": "b424f4830d1960be51ba665a837e79d1b7ed5ec0",
-            "portfolio_release": "2026.12-payees.2.33.0.1",
+            "local_statement_files": os.environ.get("SLOWBOOKS_DESKTOP") == "1"
+            and bool(os.environ.get("SLOWBOOKS_DATA_DIR")),
+            "upstream_reviewed_version": "2.33.6",
+            "upstream_reviewed_release": "bb6ede5b3ebc3d25aeb0b56211f8d2a00da601d7",
+            "upstream_reviewed_main": "e84b8c8bac21a0a0b2828b8cea356ebf00d747c5",
+            "upstream_reviewed_candidate": "834a5db7fb708618e87b71c29328bfd4f33c5483",
+            "upstream_reviewed_candidate_version": "2.34.0-rc.2",
+            "upstream_reviewed_candidate_build": "915851b7a49cb937e477ddcc1b6d0babeaf23316",
+            "portfolio_release": "2026.12-statements.2.34.0.1",
             "schema_revisions": versions,
             "command_schema_digest": schema_digest(),
             "company_session_id": runtime.company_session_id(db),
@@ -116,6 +123,10 @@ def context(db: Session = Depends(get_db), projection: runtime.Projection = "ful
         },
         "agent_contract": {
             "observation_states_max_ids": 200,
+            "command_workflows": list(CATALOGS),
+            "workflow_help": "Use command_schemas(workflow=..., names_only=True) to find commands and read tools. Workflows are for discovery only.",
+            "reporting": "Use statement_pack to compare two periods or see compact statements and checks. Use statement_activity for account drill-down and property_summary for portfolio-wide property earnings, bank movements and deposit liabilities. Keep basis and scope fixed. Export a PDF or CSV locally with export_statement_pack.",
+            "review_tools": "shortage_register groups open alerts by bank and fund. Review the individual shortage_assessment before acting. payee_payment_review separates direct payments, cards, transfers, incoming funds and unresolved evidence by holder. check_register finds typed checks and separates document links from covering statements.",
             "payees": "Use payee_register for actual bank/card legs and payee_directory for identities. Payee metadata has a separate payee_digest. Statement labels are evidence only. Tax IDs use the local terminal.",
             "projections": ["full", "compact"],
             "mutation_preconditions": runtime.ConnectionExpectation.model_json_schema(),
@@ -181,7 +192,20 @@ def schema_digest():
 
 
 @router.get("/commands")
-def commands(operations: str | None = None, names_only: bool = False):
+def commands(
+    operations: str | None = None,
+    names_only: bool = False,
+    workflow: Workflow | None = None,
+):
+    if workflow is not None:
+        if operations is not None:
+            raise HTTPException(422, detail="Choose a workflow or specific operations")
+        group = CATALOGS[workflow]
+        if names_only:
+            return dict(
+                workflow=workflow, **group, command_schema_digest=schema_digest()
+            )
+        operations = ",".join(group["operations"])
     if names_only and operations is None:
         return {
             "operations": sorted(s.CONTRACTS),
@@ -359,7 +383,10 @@ def overview(
 ):
     end = end or date.today()
     start = start or date(end.year, 1, 1)
-    return reports.overview(db, start, end, entity_id, property_id, bank_id)
+    try:
+        return reports.overview(db, start, end, entity_id, property_id, bank_id)
+    except svc.Problem as exc:
+        raise error(exc) from exc
 
 
 @router.get("/statements")
@@ -367,15 +394,18 @@ def statements(
     start: date,
     end: date,
     basis: str = "accrual",
-    entity_id: list[int] = Query(default=[]),
+    entity_id: list[int] | None = Query(None),
     property_id: int | None = None,
     group_id: int | None = None,
     db: Session = Depends(get_db),
 ):
     try:
-        return reports.statements(
+        from app.portfolio.agent_exports import book_digest
+
+        report = reports.statements(
             db, start, end, entity_id, property_id, basis, group_id
         )
+        return {**report, "book_digest": book_digest(db)}
     except svc.Problem as exc:
         raise error(exc) from exc
 
@@ -385,7 +415,7 @@ def save_statements(
     start: date,
     end: date,
     basis: str = "accrual",
-    entity_id: list[int] = Query(default=[]),
+    entity_id: list[int] | None = Query(None),
     property_id: int | None = None,
     group_id: int | None = None,
     db: Session = Depends(get_db),
@@ -623,7 +653,7 @@ def statement_pdf(
     start: date,
     end: date,
     basis: str = "accrual",
-    entity_id: list[int] = Query(default=[]),
+    entity_id: list[int] | None = Query(None),
     property_id: int | None = None,
     group_id: int | None = None,
     db: Session = Depends(get_db),
@@ -914,11 +944,11 @@ def reconciliation_revision_state(ident: int, db: Session = Depends(get_db)):
 @router.get("/books-check")
 def books_check(
     entity_id: int | None = None,
-    after_id: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
-    check: Literal["journals", "bank_statements"] = "journals",
+    check: Literal["journals", "bank_statements", "card_statements"] = "journals",
 ):
     from app.portfolio.books_check import books_check as inspect_journals
 
@@ -1033,7 +1063,7 @@ def invoice_state(code: str, db: Session = Depends(get_db)):
 
 @router.get("/verification-export")
 def verification_export(
-    after_id: int = Query(default=0, ge=0),
+    after_id: int = Query(default=0, ge=0, le=s.MAX_ID),
     limit: int = Query(default=100, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
@@ -1132,7 +1162,7 @@ def document_state(
 def transaction_register(
     codes: list[str] | None = Query(None),
     status: str = "open",
-    after_id: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
     entity_ids: list[int] | None = Query(None, max_length=100),
@@ -1226,7 +1256,7 @@ def receipt_candidates(
     order_id: str | None = None,
     alias: str | None = None,
     limit: int = Query(50, ge=1, le=200),
-    after_id: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
 ):
@@ -1270,16 +1300,16 @@ def movement_check(
 
 @router.get("/payee-register")
 def payee_register(
-    after_id: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
-    payee_id: int | None = Query(None, gt=0),
-    account_id: int | None = Query(None, gt=0),
-    entity_id: int | None = Query(None, gt=0),
+    payee_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    account_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
     status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
     start: date | None = None,
     end: date | None = None,
-    observation_id: int | None = Query(None, gt=0),
+    observation_id: int | None = Query(None, gt=0, le=s.MAX_ID),
     counts_only: bool = False,
     direction: Literal["to", "from"] | None = None,
     search: str | None = Query(None, min_length=1, max_length=250, pattern=r"\S"),
@@ -1310,10 +1340,10 @@ def payee_register(
 
 @router.get("/payee-directory")
 def payee_directory(
-    after_id: int = Query(0, ge=0),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
-    payee_id: int | None = Query(None, gt=0),
+    payee_id: int | None = Query(None, gt=0, le=s.MAX_ID),
     search: str | None = Query(None, min_length=1, max_length=250, pattern=r"\S"),
     db: Session = Depends(get_db),
 ):
@@ -1327,24 +1357,25 @@ def payee_directory(
 
 @router.get("/bank-accounts")
 def bank_accounts(
-    entity_id: int | None = Query(None, gt=0),
-    after_id: int = Query(0, ge=0),
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    after_id: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(100, ge=1, le=200),
     expected_book_digest: str | None = None,
+    as_of: date | None = None,
     db: Session = Depends(get_db),
 ):
     from app.portfolio.bank_accounts import bank_accounts as overview
 
     try:
-        return overview(db, entity_id, after_id, limit, expected_book_digest)
+        return overview(db, entity_id, after_id, limit, expected_book_digest, as_of)
     except svc.Problem as exc:
         raise error(exc) from exc
 
 
 @router.get("/payee-summary")
 def payee_summary(
-    entity_id: int | None = Query(None, gt=0),
-    account_id: int | None = Query(None, gt=0),
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    account_id: int | None = Query(None, gt=0, le=s.MAX_ID),
     start: date | None = None,
     end: date | None = None,
     status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
@@ -1367,5 +1398,221 @@ def payee_summary(
             limit,
             expected_book_digest,
         )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/property-summary")
+def property_summary(
+    start: date,
+    end: date,
+    basis: statement_pack.Basis = "accrual",
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    property_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    view: Literal["properties", "property_entity"] = "properties",
+    unassigned_only: bool = False,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.property_summary import summary
+
+    try:
+        return summary(
+            db,
+            start,
+            end,
+            basis=basis,
+            entity_id=entity_id,
+            property_id=property_id,
+            view=view,
+            unassigned_only=unassigned_only,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/check-register")
+def check_register(
+    start: date,
+    end: date,
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    account_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    check_number: str | None = Query(None, min_length=1, max_length=200),
+    missing_reference: bool = False,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.check_register import register
+
+    try:
+        return register(
+            db,
+            start,
+            end,
+            entity_id=entity_id,
+            account_id=account_id,
+            check_number=check_number,
+            missing_reference=missing_reference,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/payee-payment-review")
+def payee_payment_review(
+    year: int = Query(ge=1, le=9999),
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    payee_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    account_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    threshold_cents: int | None = Query(None, gt=0, le=s.MAX_ID),
+    view: Literal["summary", "transactions"] = "summary",
+    bucket: Literal["direct", "card", "transfer", "incoming", "review"] | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.payee_payments import review
+
+    try:
+        return review(
+            db,
+            year,
+            entity_id=entity_id,
+            payee_id=payee_id,
+            account_id=account_id,
+            threshold_cents=threshold_cents,
+            view=view,
+            bucket=bucket,
+            status=status,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/shortage-register")
+def shortage_register(
+    through: date,
+    entity_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    account_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    fund_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    scope: Literal["bank", "fund", "unknown"] | None = None,
+    view: Literal["groups", "alerts"] = "groups",
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.shortage_register import register
+
+    try:
+        return register(
+            db,
+            through,
+            entity_id=entity_id,
+            account_id=account_id,
+            fund_id=fund_id,
+            scope=scope,
+            view=view,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+def _report_scope(
+    start: date,
+    end: date,
+    basis: statement_pack.Basis = "accrual",
+    entity_id: list[int] | None = Query(None),
+    property_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    group_id: int | None = Query(None, gt=0, le=s.MAX_ID),
+    expected_book_digest: str | None = None,
+):
+    return dict(
+        start=start,
+        end=end,
+        basis=basis,
+        entity_ids=entity_id,
+        property_id=property_id,
+        group_id=group_id,
+        expected_book_digest=expected_book_digest,
+    )
+
+
+def _comparison(
+    compare_start: date | None = None,
+    compare_end: date | None = None,
+    scope: dict = Depends(_report_scope),
+):
+    return {**scope, "compare_start": compare_start, "compare_end": compare_end}
+
+
+@router.get("/statement-pack")
+def comparative_statements(
+    section: statement_pack.Section = "summary",
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    params: dict = Depends(_comparison),
+    db: Session = Depends(get_db),
+):
+    try:
+        return statement_pack.compile_pack(
+            db, section=section, offset=offset, limit=limit, **params
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/statement-activity")
+def statement_activity(
+    account_id: int = Query(gt=0, le=s.MAX_ID),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    params: dict = Depends(_report_scope),
+    db: Session = Depends(get_db),
+):
+    try:
+        return statement_pack.activity(
+            db, account_id, offset=offset, limit=limit, **params
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.post("/statement-pack/export")
+def export_statement_pack(
+    file_format: Literal["pdf", "csv"],
+    params: dict = Depends(_comparison),
+    db: Session = Depends(get_db),
+):
+    import os
+    from pathlib import Path
+    from app.portfolio.statement_exports import save_pack
+
+    folder = os.environ.get("SLOWBOOKS_DATA_DIR")
+    if os.environ.get("SLOWBOOKS_DESKTOP") != "1" or not folder:
+        raise HTTPException(
+            409, detail="Use the native desktop service to save statements"
+        )
+    try:
+        data = statement_pack.compile_pack(db, for_export=True, **params)
+        return save_pack(Path(folder) / "Exports", data, file_format)
     except svc.Problem as exc:
         raise error(exc) from exc

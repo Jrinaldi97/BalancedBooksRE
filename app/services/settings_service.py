@@ -22,8 +22,25 @@ _SENSITIVE_KEYS = frozenset(
         "session_secret",
         # which company a sign-in belongs to (app/services/auth.py)
         "company_session_id",
+        "qbo_oauth_state",
+        "accountants_copy_token",
     }
 )
+
+# SimpleFIN keeps its own account labels, balances, matches and checkpoints.
+# Its authenticated routes read them individually with get_setting_raw().
+# Never send these records to general settings, templates or a settings Save.
+FEED_STATE_KEYS = frozenset(
+    {
+        "simplefin_accounts_cache",
+        "simplefin_account_map",
+        "simplefin_last_sync",
+        "simplefin_feed_last_sync",
+        "simplefin_reversed",
+    }
+)
+_INTERNAL_KEYS = _SENSITIVE_KEYS | FEED_STATE_KEYS
+_STRIPE_PRIVATE_PREFIXES = ("sk_", "rk_", "whsec_")
 
 # Credentials that must be Fernet-encrypted at rest (fernet:v1: prefix).
 # Redaction-on-read (routes/settings SECRET_KEYS) hides these from the
@@ -66,8 +83,13 @@ def redact_secrets(settings: dict) -> dict:
     is how they drift.
     """
     return {
-        k: (SECRET_PLACEHOLDER if k in ENCRYPTED_SETTINGS_KEYS and v else v)
+        k: (
+            SECRET_PLACEHOLDER
+            if v and (k in ENCRYPTED_SETTINGS_KEYS or k == "ai_api_key")
+            else v
+        )
         for k, v in settings.items()
+        if k not in _INTERNAL_KEYS
     }
 
 
@@ -96,13 +118,21 @@ def unreadable_secret_keys(db: Session) -> list[str]:
 def get_all_settings(db: Session) -> dict:
     """Return all settings as a dict, merging DB rows over DEFAULT_SETTINGS.
 
-    Sensitive keys (password hashes, secrets) are excluded from the result.
+    Internal keys and bank-feed state are excluded. Services needing a
+    credential can still read it here. Use redact_secrets before rendering.
     """
-    rows = db.query(Settings).all()
-    result = dict(DEFAULT_SETTINGS)
+    rows = db.query(Settings).filter(Settings.key.notin_(_INTERNAL_KEYS))
+    result = {k: v for k, v in DEFAULT_SETTINGS.items() if k not in _INTERNAL_KEYS}
     for row in rows:
-        if row.key not in _SENSITIVE_KEYS:
-            result[row.key] = _maybe_decrypt(row.key, row.value)
+        result[row.key] = _maybe_decrypt(row.key, row.value)
+    # Some older company files accepted a private Stripe key in the public
+    # slot. Do not show or embed it on invoice pages, even before a new Save.
+    if (
+        (result.get("stripe_publishable_key") or "")
+        .strip()
+        .startswith(_STRIPE_PRIVATE_PREFIXES)
+    ):
+        result["stripe_publishable_key"] = ""
     return result
 
 
@@ -197,6 +227,16 @@ def clean_setting_value(key: str, value) -> str:
     """The string to store for ``key``, or SettingValueError saying what to
     type instead. Settings without a rule are stored as given."""
     text = "" if value is None else str(value).strip()
+    if key in ENCRYPTED_SETTINGS_KEYS or key == "stripe_publishable_key":
+        if value is not None and not isinstance(value, str):
+            raise SettingValueError("A credential must be text.")
+    if key == "stripe_publishable_key":
+        if text.startswith(_STRIPE_PRIVATE_PREFIXES):
+            raise SettingValueError(
+                "The Stripe publishable key starts with pk_. Use the separate "
+                "secret key and webhook secret fields for private credentials."
+            )
+        return text
     if key in _PERCENT_SETTINGS:
         label = _PERCENT_SETTINGS[key]
         if text == "":

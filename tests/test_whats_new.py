@@ -3,12 +3,15 @@
 import json
 from pathlib import Path
 
+from app import __version__
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_whats_new_feed_is_valid_and_wired():
     notes = json.loads((ROOT / "app/static/whats-new.json").read_text(encoding="utf-8"))
-    assert notes, "at least one release"
+    assert next(iter(notes)) == __version__
+    assert "BalancedBooksRE" in notes[__version__]["title"]
     for version, entry in notes.items():
         assert version.count(".") == 2, version
         assert entry["items"] and all(isinstance(i, str) and i for i in entry["items"])

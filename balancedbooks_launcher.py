@@ -160,7 +160,9 @@ def _prepare_locked(data_dir, filename):
         FORCE_HTTPS="false",
         APP_HOST="127.0.0.1",
         SLOWBOOKS_DESKTOP="1",
-        APP_VERSION="2.33.0",
+        # Upstream installers cannot open the BBRE portfolio schema.
+        SLOWBOOKS_UPDATE_CHECK="0",
+        APP_VERSION="2.34.0",
     )
     from dotenv import load_dotenv
 
@@ -305,26 +307,328 @@ def _ensure_local_token_locked(path):
         _remove_pending(pending)
 
 
+def _binary_revision():
+    # Save this before handling requests. An old stdio adapter must not open
+    # a new database listener after an in-place desktop upgrade.
+    info = os.stat(sys.executable if getattr(sys, "frozen", False) else __file__)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _receipt(token_path, port):
+    return token_path.with_name(f".{token_path.name}.{port}.listener")
+
+
+def _instance_tag(token_path, instance):
+    # No credential is in the receipt or in the public liveness response.
+    # Binding to the resolved location also distinguishes copies of one book.
+    return hashlib.sha256(
+        json.dumps([str(token_path.resolve()), _binary_revision(), instance]).encode()
+    ).hexdigest()
+
+
+def _verify_listener(connection, token_path):
+    from app import __version__
+
+    connection.request("GET", "/health")
+    response = connection.getresponse()
+    if response.status == 200:
+        health = json.loads(response.read(1025))
+        if isinstance(health, dict) and health.get("version") == __version__:
+            instance = health.get("native_listener")
+            receipt = _receipt(token_path, connection.port)
+            if (
+                isinstance(instance, str)
+                and re.fullmatch("[0-9a-f]{32}", instance)
+                and receipt.is_file()
+                and not receipt.is_symlink()
+                and receipt.stat().st_size == 64
+                and receipt.read_text() == _instance_tag(token_path, instance)
+                and connection.sock is not None
+            ):
+                # A peer closing after the probe must never cause a new,
+                # unchecked connection to be opened for the actual request.
+                connection.auto_open = False
+                return
+    raise RuntimeError(
+        "The local port belongs to a different company or build. Reconnect BalancedBooksRE."
+    )
+
+
+def _listener_present(port, token_path, timeout=5):
+    """Only an explicit refusal means this port is available for a new owner."""
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        _verify_listener(connection, token_path)
+        return True
+    except ConnectionRefusedError:
+        return False
+    finally:
+        connection.close()
+
+
 def matching_server(port, token_path):
-    """Only reuse a listener that accepts the token for these exact books."""
+    """Check native listener identity before offering a company credential."""
     import http.client
 
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
+        _verify_listener(connection, token_path)
         connection.request(
             "GET",
-            "/api/portfolio/context",
-            headers={"Authorization": "Bearer " + token_path.read_text().strip()},
+            "/api/portfolio/context?projection=compact",
+            headers={"Authorization": "Bearer " + _private_text(token_path).strip()},
         )
         response = connection.getresponse()
-        return (
-            response.status == 200
-            and json.loads(response.read()).get("product") == "BalancedBooksRE"
+        expected = (
+            "portfolio.db"
+            if token_path.name == "ai-connection.token"
+            else token_path.name.removesuffix(".token")
         )
-    except (http.client.HTTPException, OSError, ValueError):
+        data = json.loads(response.read()) if response.status == 200 else {}
+        return (
+            data.get("product") == "BalancedBooksRE"
+            and data.get("connection", {}).get("company_file") == expected
+        )
+    except (http.client.HTTPException, OSError, ValueError, RuntimeError):
         return False
     finally:
         connection.close()
+
+
+class NativeListener:
+    """One verified HTTP service per book, shared by desktop and stdio clients."""
+
+    def __init__(self, data_dir, filename, port):
+        self.data_dir = data_dir
+        self.filename = filename
+        _, self.credential, self.port = company_paths(data_dir, filename)
+        self.port = port or self.port
+        self.revision = _binary_revision()
+        self.server = self.thread = None
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def _current(self):
+        if self.closed or self.revision != _binary_revision():
+            raise RuntimeError(
+                "The application changed. Start a new BalancedBooksRE session."
+            )
+
+    def ensure(self):
+        self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.data_dir, 0o700)
+        # Serialize the probe through readiness, never the listener lifetime.
+        with self.lock, _startup_lock(self.data_dir):
+            self._current()
+            if _listener_present(self.port, self.credential):
+                return
+            if self.thread and self.thread.is_alive():
+                raise RuntimeError(
+                    "The local accounting service is still shutting down."
+                )
+            _prepare_locked(self.data_dir, self.filename)
+            os.environ["APP_PORT"] = str(self.port)
+            import uvicorn
+            from app.main import app
+
+            instance = secrets.token_hex(16)
+            app.state.native_listener = instance
+            self.server = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    host="127.0.0.1",
+                    port=self.port,
+                    log_level="info",
+                    access_log=False,
+                )
+            )
+            self.thread = threading.Thread(target=self.server.run, daemon=True)
+            self.thread.start()
+            try:
+                for _ in range(300):
+                    if not self.thread.is_alive():
+                        raise RuntimeError(
+                            "The local accounting service could not start."
+                        )
+                    if self.server.started:
+                        marker = _receipt(self.credential, self.port)
+                        temporary = marker.with_name(".listener-" + instance)
+                        _atomic_create(
+                            temporary, _instance_tag(self.credential, instance)
+                        )
+                        try:
+                            temporary.replace(marker)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                        return
+                    time.sleep(0.1)
+                raise RuntimeError("The local accounting service did not become ready.")
+            except BaseException:
+                self.server.should_exit = True
+                self.thread.join(timeout=15)
+                raise
+
+    def connect(self, connection):
+        """Only a failed preflight can elect a new owner. Never replay a tool."""
+        import http.client
+
+        self._current()
+        if connection.host != "127.0.0.1" or connection.port != self.port:
+            raise RuntimeError("Unexpected local service address")
+        try:
+            _verify_listener(connection, self.credential)
+        except (ConnectionError, http.client.HTTPException, RuntimeError, ValueError):
+            connection.close()
+            self.ensure()
+            _verify_listener(connection, self.credential)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.thread:
+                self.server.should_exit = True
+                self.thread.join(timeout=15)
+
+
+class _DesktopServices:
+    """Keep the visible company's service available after its MCP owner exits.
+
+    The desktop may already have imported the application for another book.
+    A replacement always runs in its own process, with the normal startup lock
+    and company selection. No browser navigation or request is replayed.
+    """
+
+    def __init__(self, listener, desktop):
+        self.listener = listener
+        self.desktop = desktop
+        self.data_dir = listener.data_dir
+        self.active = listener.filename
+        self.children = {}
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+
+    def _paths(self, filename):
+        database, credential, port = company_paths(self.data_dir, filename)
+        if filename == self.listener.filename:
+            port = self.listener.port  # Preserve an explicit --port on return.
+        return database, credential, port
+
+    def _start(self, filename, port):
+        self.listener._current()
+        command = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            command.append(str(Path(__file__).resolve()))
+        command += [
+            "--data-dir",
+            str(self.data_dir),
+            "--company-file",
+            filename,
+            "--port",
+            str(port),
+            "--no-window",
+        ]
+        with (self.data_dir / "company-server.log").open("a") as log:
+            child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        self.children[filename] = child
+        return child
+
+    def _ready(self, child, port, credential):
+        import http.client
+
+        # Uvicorn can answer /health just before its receipt is published.
+        # A concurrent MCP client may also win startup and our child will
+        # exit. In either case wait for verified readiness before using a key.
+        deadline = time.monotonic() + 30
+        while not self.stopped.is_set():
+            finished = child.poll() is not None
+            try:
+                if _listener_present(port, credential, timeout=2):
+                    return matching_server(port, credential)
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                pass
+            if finished or time.monotonic() >= deadline:
+                break
+            self.stopped.wait(0.1)
+        return False
+
+    def open_company(self, filename):
+        with self.lock:
+            if self.stopped.is_set():
+                raise RuntimeError("The desktop is closing.")
+            self.listener._current()
+            _, credential, port = self._paths(filename)
+            if not matching_server(port, credential):
+                child = self.children.get(filename)
+                starting = child is None or child.poll() is not None
+                if starting:
+                    if _listener_present(port, credential):
+                        raise RuntimeError(
+                            "Another service uses this company's port. No books were switched."
+                        )
+                    child = self._start(filename, port)
+                if not self._ready(child, port, credential):
+                    if starting:
+                        self.desktop.stop_server(child)
+                    raise RuntimeError(
+                        "The company could not open. See company-server.log."
+                    )
+            marker = self.data_dir / "active-company.json"
+            pending = marker.with_suffix(".tmp")
+            pending.write_text(json.dumps({"file": filename}))
+            pending.replace(marker)
+            self.active = filename
+            return {"success": True, "url": f"http://127.0.0.1:{port}"}
+
+    def _check(self):
+        filename = self.active
+        if not filename:
+            return  # The picker is open, with no company on screen.
+        if filename == self.listener.filename and self.listener.thread:
+            return  # The primary server belongs to this desktop.
+        child = self.children.get(filename)
+        if child is not None:
+            status = child.poll()
+            if status != 0:
+                # Our child is running, or startup failed. Do not repeatedly
+                # launch migrations against a book that needs attention.
+                return
+            del self.children[filename]  # A concurrent owner won startup.
+        self.listener._current()
+        database, credential, port = self._paths(filename)
+        if _listener_present(port, credential, timeout=2):
+            return  # No authentication, writes or setup lock on idle polls.
+        # A disappearing company or settings file is not a new installation.
+        if (
+            not self.stopped.is_set()
+            and database.is_file()
+            and credential.is_file()
+            and (self.data_dir / "settings.env").is_file()
+        ):
+            self._start(filename, port)
+
+    def _watch(self):
+        import http.client
+
+        while not self.stopped.wait(1):
+            with self.lock:
+                if self.stopped.is_set():
+                    return
+                try:
+                    self._check()
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+                    # Timeouts, stale binaries and foreign listeners are never
+                    # permission to take ownership. A later check may succeed.
+                    continue
+
+    def close(self):
+        self.stopped.set()
+        self.watcher.join()
+        with self.lock:
+            for child in self.children.values():
+                self.desktop.stop_server(child)
 
 
 def main():
@@ -356,7 +660,7 @@ def main():
     parser.add_argument(
         "--column-mapping",
         default="{}",
-        help="JSON field-to-column mapping for CSV, XLS and XLSX",
+        help="JSON field-to-column mapping for CSV (comma or semicolon), TSV, XLS and XLSX",
     )
     parser.add_argument("--date-format", default="%Y-%m-%d")
     parser.add_argument("--sheet")
@@ -431,52 +735,38 @@ def main():
             )
         return 0
     args.port = args.port or default_port
-    prepare(args.data_dir.resolve(), filename)
-    os.environ["APP_PORT"] = str(args.port)
-    import uvicorn
-    from app.main import app
-
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host="127.0.0.1",
-            port=args.port,
-            log_level="info",
-            access_log=not args.mcp,
-        )
-    )
-    if args.no_window and not args.mcp:
-        server.run()
-        return 0
-    thread = None
-    if not matching_server(args.port, token_path):
-        thread = threading.Thread(target=server.run, daemon=True)
-        thread.start()
-        for _ in range(300):
-            if server.started:
-                break
-            if not thread.is_alive():
-                if matching_server(args.port, token_path):
-                    thread = None
-                    break
-                raise RuntimeError(
-                    "The accounting service could not start. The port may be in use."
-                )
-            time.sleep(0.1)
-        if thread and not server.started:
-            raise RuntimeError("The local accounting server did not become ready")
+    os.environ["SLOWBOOKS_DATA_DIR"] = str(args.data_dir)
+    listener = NativeListener(args.data_dir, filename, args.port)
+    listener.ensure()
     if args.mcp:
         os.environ["BALANCEDBOOKS_URL"] = f"http://127.0.0.1:{args.port}"
         os.environ["BALANCEDBOOKS_TOKEN_FILE"] = str(token_path)
-        from app.portfolio.mcp_server import configuration, mcp
-
-        configuration()
         try:
-            mcp.run(transport="stdio")
+            from app.portfolio import mcp_server
+
+            mcp_server.configuration()
+            mcp_server.native_preflight = listener.connect
+            mcp_server.mcp.run(transport="stdio")
         finally:
-            if thread:
-                server.should_exit = True
-                thread.join(timeout=15)
+            listener.close()
+        return 0
+    if args.no_window:
+        try:
+            if listener.thread:
+                # Uvicorn runs outside the main thread, so relay a desktop
+                # shutdown to its normal graceful exit path.
+                import signal
+
+                def stop_server(*_):
+                    listener.server.should_exit = True
+
+                previous = signal.signal(signal.SIGTERM, stop_server)
+                try:
+                    listener.thread.join()
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
+        finally:
+            listener.close()
         return 0
     import webview
     import desktop_launcher as desktop
@@ -507,53 +797,21 @@ def main():
             result["last_opened"] = selected_company(args.data_dir)
             return result
 
+        def show_picker(self):
+            with services.lock:
+                result = super().show_picker()
+                if result.get("success"):
+                    services.active = None
+                return result
+
         def open_company(self, filename):
             try:
-                _, credential, port = company_paths(args.data_dir, filename)
-                if not matching_server(port, credential):
-                    if desktop._server_already_running(port):
-                        return {
-                            "success": False,
-                            "error": "Another service uses this company's port. No books were switched.",
-                        }
-                    command = [sys.executable]
-                    if not getattr(sys, "frozen", False):
-                        command.append(str(Path(__file__).resolve()))
-                    command += [
-                        "--data-dir",
-                        str(args.data_dir),
-                        "--company-file",
-                        filename,
-                        "--port",
-                        str(port),
-                        "--no-window",
-                    ]
-                    log = open(args.data_dir / "company-server.log", "a")
-                    try:
-                        process = subprocess.Popen(
-                            command, stdout=log, stderr=subprocess.STDOUT
-                        )
-                    finally:
-                        log.close()
-                    if not desktop.wait_for_health(
-                        process, port, timeout=30
-                    ) or not matching_server(port, credential):
-                        desktop.stop_server(process)
-                        return {
-                            "success": False,
-                            "error": "The company could not open. See company-server.log.",
-                        }
-                    self.children.append(process)
-                marker = args.data_dir / "active-company.json"
-                pending = marker.with_suffix(".tmp")
-                pending.write_text(json.dumps({"file": filename}))
-                pending.replace(marker)
-                return {"success": True, "url": f"http://127.0.0.1:{port}"}
+                return services.open_company(filename)
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
 
+    services = _DesktopServices(listener, desktop)
     bridge = CompanyPicker(args.port)
-    bridge.children = []
     webview.settings["ALLOW_DOWNLOADS"] = True
     bridge._window = webview.create_window(
         "BalancedBooksRE",
@@ -563,14 +821,14 @@ def main():
         height=800,
         min_size=(960, 680),
     )
+    services.watcher.start()
     try:
         webview.start(private_mode=False, storage_path=str(args.data_dir / "webview"))
     finally:
-        for child in bridge.children:
-            desktop.stop_server(child)
-        if thread:
-            server.should_exit = True
-            thread.join(timeout=15)
+        try:
+            services.close()
+        finally:
+            listener.close()
     return 0
 
 

@@ -181,7 +181,8 @@ def _restore_checked(db, data, filepath):
     # row records intent in the CURRENT (pre-restore) DB; pair it with the
     # backup-file's own contents for the full picture. Committed immediately
     # so it survives even if the restore process aborts mid-way — and so the
-    # safety backup below carries it.
+    # safety backup below carries it. After the restore succeeds the restored
+    # company receives its own completion record in a fresh session.
     from app.services.audit import log_event
 
     log_event(
@@ -283,4 +284,36 @@ def _replace_from_snapshot(db, filepath, safety):
         except OSError:
             # the books are restored; the list catches up at the next start
             logger.exception("Could not rename the company list entry")
+    if not _record_completed_restore(db, filepath.name, safety["filename"]):
+        result["audit_warning"] = (
+            "Restore succeeded, but the completion entry could not be saved "
+            "to the restored audit log. Keep the safety backup."
+        )
     return {**result, "safety_backup": safety["filename"]}
+
+
+def _record_completed_restore(db, filename, safety_backup):
+    """Write into the replaced database only after all recovery checks pass."""
+    import app.database as database
+    from app.services.audit import _actor, log_event
+
+    try:
+        with database.SessionLocal() as restored:
+            restored.info["acting_username"] = _actor(db)
+            log_event(
+                restored,
+                table_name="backups",
+                record_id=0,
+                action="RESTORE",
+                new_values={"filename": filename, "safety_backup": safety_backup},
+                source="restore",
+            )
+            restored.commit()
+        return True
+    except Exception as exc:
+        # Do not invite a second replacement by failing a completed restore.
+        logger.warning(
+            "Could not write the completed restore to the audit log (%s)",
+            type(exc).__name__,
+        )
+        return False

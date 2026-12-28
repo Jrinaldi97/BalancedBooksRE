@@ -116,16 +116,16 @@ def get_tax_liability(
 
 # --- 1099-NEC / 1096 -------------------------------------------------------
 @router.get("/1099")
-def get_1099(year: int = Query(...), db: Session = Depends(get_db)):
-    return {
-        "year": year,
-        "transmittal": form_1099.compute_1096(db, year),
-        "vendors": form_1099.compute_1099_data(db, year),
-    }
+def get_1099(year: int = Query(..., ge=1, le=9999), db: Session = Depends(get_db)):
+    review = form_1099.annual_review(db, year)
+    review["vendors"] = [r for r in review["vendors"] if r["vendor_1099_type"] == "NEC"]
+    return review
 
 
 @router.get("/1099/{vendor_id}/pdf")
-def get_1099_pdf(vendor_id: int, year: int = Query(...), db: Session = Depends(get_db)):
+def get_1099_pdf(
+    vendor_id: int, year: int = Query(..., ge=1, le=9999), db: Session = Depends(get_db)
+):
     try:
         pdf = form_1099.generate_1099_nec_pdf(db, year, vendor_id, _company(db))
     except ValueError as e:
@@ -138,6 +138,6 @@ def get_1099_pdf(vendor_id: int, year: int = Query(...), db: Session = Depends(g
 
 
 @router.get("/1096/pdf")
-def get_1096_pdf(year: int = Query(...), db: Session = Depends(get_db)):
+def get_1096_pdf(year: int = Query(..., ge=1, le=9999), db: Session = Depends(get_db)):
     pdf = form_1099.generate_1096_pdf(db, year, _company(db))
     return _pdf(pdf, "1096", year)

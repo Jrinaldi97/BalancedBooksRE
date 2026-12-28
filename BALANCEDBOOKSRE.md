@@ -2,6 +2,10 @@
 
 An independently modified, single-user Mac fork of SlowBooks Pro 2026 for real-estate bookkeeping. SlowBooks Pro 2026 was originally created by Trent Von Holten. The original source-available [LICENSE](LICENSE) applies; this is not an OSI open-source license.
 
+## Current Mac release
+
+[BBRE 2.34.0](docs/releases/2.34.0.md) and the matching [BBRE plugin](plugins/bbre) use the existing bb0010 schema. See the [reporting guide](plugins/bbre/skills/balancedbooksre/references/reporting.md) for comparative statements, property totals, check evidence and payee screening. Reconnect after upgrading and verify the selected company with `context(projection="compact")`.
+
 ## Everyday use
 
 Almost all day-to-day work uses the BBRE plugin in ChatGPT Desktop / Codex on Mac, often alongside the Accounting skill. Native tools cover the portfolio overview, bank activity, reviews and statements. The GUI also supports entity and property setup. Give local Codex bank exports and supporting information. Codex uses authenticated tools to import, classify and post supported activity. Uncertain observed movements can be posted to suspense and remain visible for clarification. Imported activity is never silently classified merely from a matching amount.
@@ -38,7 +42,7 @@ A balanced trial balance alone is not evidence that recognition, estimates, disc
 
 ## Documents, imports and recovery
 
-CSV and XLSX intake uses explicit column/date mappings and integer cents. Duplicate identity and overlapping exports are distinguished from legitimate identical transactions. PDFs are supporting evidence: Codex can read them and submit sourced observations; extracted PDF rows should be reconciled to the statement before closing. This is not an unattended PDF/OCR classifier.
+CSV, TSV, XLS and XLSX intake uses explicit column and date mappings with integer cents. Bank OFX, QFX and QBO statements retain their own fields and verified source IDs. Compare full-file totals and confirm the destination before importing. Duplicate identity and overlapping exports are distinguished from legitimate identical transactions. PDFs are supporting evidence: Codex can read them and submit sourced observations; extracted PDF rows should be reconciled to the statement before closing. This is not an unattended PDF/OCR classifier.
 
 Dropbox documents retain stable provider IDs, append-only location histories and optional hashes. The app stores references, not a second copy of the Dropbox originals. Retrieve/read originals through local Codex or its Dropbox tools. A database backup therefore does not replace Dropbox file recovery.
 

@@ -632,7 +632,7 @@ const ReportsPage = {
                     ${data.class_name ? `&middot; ${T('Class')}: <strong>${escapeHtml(data.class_name)}</strong>` : ''}
                     ${jobOn && data.job_name ? `&middot; ${T('Job')}: <strong>${escapeHtml(data.job_name)}</strong>` : ''}
                     &middot; ${formatDate(data.start_date)} → ${formatDate(data.end_date)}
-                    &middot; Opening: <strong>${formatCurrency(data.opening_balance)}</strong>
+                    ${data.from_zero ? '' : `&middot; Opening: <strong>${formatCurrency(data.opening_balance)}</strong>`}
                     &middot; Net: <strong>${formatCurrency(data.period_net)}</strong>
                 </p>
                 <div class="table-container"><table>
@@ -642,7 +642,7 @@ const ReportsPage = {
                         <th scope="col" aria-label="Cleared" title="✓ cleared · R reconciled">✓</th>
                     </tr></thead>
                     <tbody>
-                        <tr style="color:var(--text-muted);"><td></td><td colspan="6">Balance brought forward</td><td class="amount">${formatCurrency(data.opening_balance)}</td><td></td></tr>
+                        ${data.from_zero ? '' : `<tr style="color:var(--text-muted);"><td></td><td colspan="6">Balance brought forward</td><td class="amount">${formatCurrency(data.opening_balance)}</td><td></td></tr>`}
                         ${rows || '<tr><td colspan="9" style="text-align:center; color:var(--gray-400);">No entries in range</td></tr>'}
                         <tr style="font-weight:600; background:var(--gray-50);">
                             <td colspan="5">Period total</td>
@@ -1461,6 +1461,7 @@ const ReportsPage = {
                         </tr>
                         <tr><td>Cash at beginning of period</td><td class="amount">${formatCurrency(data.beginning_cash)}</td></tr>
                         <tr style="font-weight:700;"><td>Cash at end of period</td><td class="amount">${formatCurrency(data.ending_cash)}</td></tr>
+                        ${data.noncash?.length ? head('Noncash investing and financing activities') + rows(data.noncash, 24) : ''}
                     </tbody>
                 </table></div>`;
         }, "Dates", false, { reportType: 'cash_flow', view: 'cash-flow', prefill });
@@ -1502,24 +1503,34 @@ const ReportsPage = {
                 content.innerHTML = '<div class="empty-state"><p>No 1099 vendors found. Flag vendors as 1099 in the Vendors page.</p></div>';
                 return;
             }
-            // A vendor's name opens the vendor's page (R9)
+            const money = amount => !data.currency || data.currency === 'USD'
+                ? formatCurrency(amount) : escapeHtml(data.currency) + ' ' + Number(amount).toFixed(2);
+            const screen = i => {
+                if (i.above_threshold == null) return 'Verify threshold';
+                const group = i.threshold_records > 1
+                    ? `<br>${Number(i.threshold_records)} records total ${money(i.combined_paid)}` : '';
+                return (i.above_threshold ? 'Meets NEC threshold' : 'Below NEC threshold') + group;
+            };
+            const threshold = data.threshold == null ? 'Check NEC threshold'
+                : `${data.vendors_above_threshold} NEC record(s) at or above ${money(data.threshold)}`;
             let rows = data.items.map(i =>
                 `<tr${i.above_threshold ? ' style="background:var(--primary-light);"' : ''}>
                     <td>${i.vendor_id ? ReportsPage._rowLink(`ReportsPage.openVendor(${i.vendor_id}, this)`, i.vendor_name, `vendor:${i.vendor_id}`) : escapeHtml(i.vendor_name)}</td>
                     <td>${escapeHtml(i.tax_id)}</td>
                     <td>${escapeHtml(i.vendor_1099_type)}</td>
-                    <td class="amount">${formatCurrency(i.total_paid)}</td>
+                    <td class="amount">${money(i.total_paid)}</td>
                     <td>${i.w9_on_file ? 'On file' : (i.above_threshold ? '<span style="color:var(--danger); font-weight:700;">No W-9</span>' : 'No')}</td>
-                    <td>${i.above_threshold ? '<span style="color:var(--danger); font-weight:700;">REPORT</span>' : ''}</td>
+                    <td>${screen(i)}</td>
                 </tr>`
             ).join('');
             rows += `<tr style="font-weight:700; background:var(--gray-50);">
-                <td colspan="3">TOTAL</td><td class="amount">${formatCurrency(data.total)}</td>
+                <td colspan="3">TOTAL</td><td class="amount">${money(data.total)}</td>
                 <td>${data.vendors_missing_w9 ? `${data.vendors_missing_w9} with no W-9` : ''}</td>
-                <td>${data.vendors_above_threshold} vendor(s) above $${data.threshold}</td></tr>`;
+                <td>${threshold}</td></tr>`;
             content.innerHTML = `
+                <p>${escapeHtml(data.scope || '')}</p>
                 <div class="table-container"><table>
-                    <thead><tr><th scope="col">Vendor</th><th scope="col">Tax ID</th><th scope="col">Type</th><th scope="col" class="amount">Total Paid</th><th scope="col">W-9</th><th scope="col">Status</th></tr></thead>
+                    <thead><tr><th scope="col">Vendor</th><th scope="col">Tax ID (last four)</th><th scope="col">Type</th><th scope="col" class="amount">Payments in scope</th><th scope="col">W-9</th><th scope="col">Status</th></tr></thead>
                     <tbody>${rows}</tbody>
                 </table></div>`;
             const restored = ReportsPage._refocusRow(content);
@@ -2170,6 +2181,21 @@ ReportsPage.fixedAssetReconciliation = async function () {
         <td class="amount">${formatCurrency(t.accumulated_depreciation)}</td>
         <td class="amount">${formatCurrency(t.book_value)}</td>
     </tr>`).join('');
+    const gl = data.gl_reconciliation;
+    const accountRows = gl.accounts.map(a => `<tr>
+        <td>${escapeHtml(a.kind)}</td>
+        <td>${escapeHtml(a.account_label)}</td>
+        <td class="amount">${formatCurrency(a.register_amount)}</td>
+        <td class="amount">${formatCurrency(a.gl_balance)}</td>
+        <td class="amount">${a.variance ? `<strong>${formatCurrency(a.variance)}</strong>` : formatCurrency(0)}</td>
+    </tr>`).join('');
+    const issues = gl.mapping_issues.map(s => `<li>${escapeHtml(s)}</li>`).join('');
+    const totals = issues ? '' : `<tfoot><tr>
+        <th scope="row" colspan="2">Net book value</th>
+        <td class="amount">${formatCurrency(data.total_book_value)}</td>
+        <td class="amount">${formatCurrency(gl.gl_total_book_value)}</td>
+        <td class="amount">${formatCurrency(gl.nbv_variance)}</td>
+    </tr></tfoot>`;
     openModal('Fixed Asset Reconciliation', `
         <div class="table-container"><table>
             <thead><tr><th scope="col">Asset Type</th><th scope="col" class="amount">Assets</th><th scope="col" class="amount">Cost</th>
@@ -2182,10 +2208,17 @@ ReportsPage.fixedAssetReconciliation = async function () {
                 <td class="amount">${formatCurrency(data.total_book_value)}</td>
             </tr></tfoot>
         </table></div>
-        <div style="font-size:11px; color:var(--gray-500); margin-top:8px;">
-            Compare against the mapped fixed-asset and accumulated-depreciation
-            GL accounts — differences mean unposted acquisitions or manual GL edits.
-        </div>`);
+        <h3 style="margin:16px 0 8px;">Register and ledger</h3>
+        ${issues ? `<p>Check the account mappings before comparing totals.</p><ul>${issues}</ul>` : ''}
+        ${accountRows ? `<div class="table-container"><table>
+            <thead><tr><th scope="col">Kind</th><th scope="col">Account</th>
+                <th scope="col" class="amount">Register</th><th scope="col" class="amount">Ledger</th>
+                <th scope="col" class="amount">Difference</th></tr></thead>
+            <tbody>${accountRows}</tbody>${totals}
+        </table></div>
+        <p>Differences show the current ledger balance less the register amount. Check unposted purchases, manual entries and posting dates.</p>
+        ${gl.register_last_depreciation_date ? `<p>Latest depreciation through ${escapeHtml(gl.register_last_depreciation_date)}.</p>` : ''}`
+        : '<p>No separate ledger mappings to compare.</p>'}`, { wide: true });
 };
 
 // Financial statements pack — one PDF with P&L, Balance Sheet, Trial Balance.

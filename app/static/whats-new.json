@@ -1,4 +1,13 @@
 {
+  "2.34.0": {
+    "title": "BalancedBooksRE portfolio reporting",
+    "items": [
+      "Compare two periods, follow a statement line to its entries and save the statements as PDF or CSV.",
+      "See income, expenses, bank allocations, deposits and last-month rent by property. Use Command-K to find a record.",
+      "Find checks with missing or repeated references, review fund shortages and check import totals before posting.",
+      "Ask Codex or ChatGPT to trace an amount, review payee payments or prepare an Accounting handoff."
+    ]
+  },
   "2.22.3": {
     "title": "The ledger behind the dashboard",
     "items": [

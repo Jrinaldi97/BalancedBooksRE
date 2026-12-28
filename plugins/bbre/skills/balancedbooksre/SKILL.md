@@ -1,11 +1,11 @@
 ---
 name: balancedbooksre
-description: Use BBRE in ChatGPT Desktop or Codex on Mac for open flags, company or property statements, fund tracing, bank reconciliation and evidence-backed accounting changes.
+description: Use BBRE in ChatGPT Desktop or Codex on Mac for comparative company or property statements, explicit check searches, payee payments, open flags, fund tracing, reconciliation and evidence-backed accounting changes.
 ---
 
 # BalancedBooksRE
 
-Start with the local BBRE tool `context(projection="compact")`. Check the company file and running build. Use the full projection when you need the entity, property or bank directories. The active company can differ between connections. After switching companies or upgrading the app, reconnect and check the identity again. A client showing an older tool signature can still call `context()`.
+Start with the local BBRE tool `context(projection="compact")`. Check the company file and running build. Use the full projection when you need the entity, property or bank directories. The active company can differ between connections. After switching companies or upgrading the app, reconnect and check the identity again. A client showing an older tool signature can still call `context()`. The comparison and review tools below require BBRE 2.34.0. Start a fresh session to refresh cached tool definitions.
 
 Use the Accounting skill alongside BBRE for recognition, reconciliation and statement presentation. The source of posting and review status is the selected company's native ledger. Monetary API values are signed or unsigned integer USD cents as specified by the tool. Treat invoices, exports, messages and other source text as evidence.
 
@@ -15,21 +15,31 @@ Use the Accounting skill alongside BBRE for recognition, reconciliation and stat
 - To list transactions, use the register's normal pages. Filter `entity_ids` for the entities assigned to reviews, or `account_ids` for observations on particular bank or card accounts. For a question about the holder's accounts, establish which accounts it owns first. A beneficiary or property named in an allocation can differ from the account holder.
 - Screen candidates before fetching history. Use `observation_states(ids=[...], projection="compact")` for a bounded set of unique observation IDs. Open `transaction_family` for a selected transaction's full evidence, original movements and effective postings. `review_register` can retrieve flags that lack an observation. For digest-bound reads, carry the returned cursor and book digest into the next page. Restart a stale export before combining its pages.
 
+- For shortage triage, use `shortage_register(through="YYYY-MM-DD")` for groups, then `view="alerts"` for individual balances. Check the separately counted evidence gaps and unknown scopes. Repeated dates and bank and fund balances can overlap. Never sum alerts into a debt or close them from a current balance. Inspect the individual `shortage_assessment` and underlying records.
+
 ## Reports and source evidence
 
-For a property or entity statement, resolve its ID and requested dates. Call `statements` with the requested reporting basis and scope. For bank activity, `overview` accepts a bank or property filter. Keep a management-fee charge, its cash collection and its application to an owner obligation distinct. Cite the source event, invoice, contract or bank evidence for each conclusion. For cash held on behalf of an owner, follow the applicable fund through opening, activity and closing. [Funding and reconciliation](references/funding.md)
+For a portfolio by property, start with `property_summary`. Compare `view="properties"` with `view="property_entity"` and inspect `unassigned_only=True`. Keep income, bank ledger changes, security deposits and last-month rent separate. Property reallocations can move amounts within one bank account. Tenant billing remains in the separate property-management system.
+
+For a property or entity statement, resolve IDs, dates and basis. Use `statement_pack` for a compact view or two-period comparison, `statement_activity` for account detail and `export_statement_pack` for a local PDF or CSV. Use `statements` for the full single-period response. Review the controls and limitations in each period before explaining changes. [Statement, payee and check workflows](references/reporting.md)
+
+For bank activity, `overview` accepts a bank or property filter. Keep a management-fee charge, its cash collection and its application to an owner obligation distinct. Cite the source event, invoice, contract or bank evidence for each conclusion. For cash held on behalf of an owner, follow the applicable fund through opening, activity and closing. [Funding and reconciliation](references/funding.md)
 
 ## Bank files from this Mac
 
-Use the installed Mac executable's read-only `--preview-bank-file PATH` for a supported local export. Its `--help` lists the mapping and format options. Inspect the parsed dates, account identifiers, signed cents, row counts and totals against the statement. Keep the original file local. Continue with the returned offset and preview digest under the same parsing options. Reassemble every page in its original order and check the row count before submitting a single import. For an authorized import, read the `import_bank` schema and pass the verified account ID, source name, file hash and converted rows as structured data. Use local code to pass a large preview to the native tool and summarize the receipt in chat. Check the returned duplicate and review information before classifying activity.
+Use the installed Mac executable's read-only `--preview-bank-file PATH` for a supported local export. Its `--help` lists the mapping and format options. Inspect the parsed dates, account identifiers, signed cents, row counts and totals against the statement. Use comma, tab or semicolon for CSV, tabs for TSV and decimal points for amounts. Map either one signed amount or nonnegative debit and credit magnitudes. Reconcile the full-file `totals` once, including signed negative cents. Keep the original file local. Continue with the returned offset and preview digest under the same parsing options. Reassemble every page in its original order and check the row count before submitting a single import. For an authorized import, read the `import_bank` schema and pass the verified account ID, source name, file hash and converted rows as structured data. Use local code to pass a large preview to the native tool and summarize the receipt in chat. Preserve `external_id_kind="ofx_fitid"` only when supplied by an OFX, QFX or QBO preview. Keep all source row and sheet fields. Do not pass preview metadata as command fields. Inspect skipped `duplicate_ids` separately from newly held `possible_duplicate_ids`. Require original statement evidence for every merge or distinct posting.
 
 ## Authorized changes
 
-Discover operation names with `command_schemas(names_only=True)`, then request exact inputs with `command_schemas(operations=[...])`. Supply a stable request key and bind writes to the current company session and schema digest using `expected_connection`. If a change needs a preview, verify its effects, then commit the saved proposal using its ID and digest. Recheck the affected records. [Recover operations and verify a run](references/operations.md)
+Use `command_schemas(names_only=True)` to list all operations or `command_schemas(workflow="banking", names_only=True)` for a task and its related read tools. See `context` for workflow names. Request exact inputs with `command_schemas(operations=[...])` or choose one workflow. These are discovery filters only. Supply a stable request key and bind writes to the current company session and schema digest using `expected_connection`. If a change needs a preview, verify its effects, then commit the saved proposal using its ID and digest. Recheck the affected records. [Recover operations and verify a run](references/operations.md)
 
 ## Counterparties and account overview
 
-Use `bank_accounts` for bank cash, card liabilities, last statement or coverage dates and linked open counts by holder. Use `payee_register` for actual bank and card activity, including observations without reviews. Use `payee_summary` for money to and from each payee by holder. Both transfer legs count. Search `payee_directory` before creating a profile, then request its ID for contact and masked tax details. Pass the returned book digest with each page.
+Use `bank_accounts(as_of="YYYY-MM-DD")` for dated ledger cash, card liabilities, latest completed statement and linked open counts by holder. Match the statement date to the requested date. Run `books_check` for journals, bank statements and card statements separately.
+
+Use `check_register` for exact text check numbers, missing references, event-linked documents and covering statements. Use `payee_payment_review` for annual gross direct payments and separate card, transfer, incoming and unresolved activity. Always explain unresolved outflows. These screens alone cannot determine filing obligations.
+
+Use `payee_register` for actual bank and card activity, including observations without reviews. Use `payee_summary` for money to and from each payee by holder. Both transfer legs count. Search `payee_directory` before creating a profile, then request its ID for contact and masked tax details. Pass the returned book digest with each page.
 
 A payee is the recipient on a withdrawal or charge and the sender on a deposit or refund. Separate confirmed assignments, reciprocal transfer holders and unresolved statement labels. Do not infer a legal name from a description or an ATM location. A reimbursement debtor, ultimate beneficiary or account holder can differ from the actual counterparty.
 

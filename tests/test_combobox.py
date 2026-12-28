@@ -42,9 +42,7 @@ NOTE = "() => document.querySelector('.cbx-note').textContent"
 def _dialog(page, handled, route, call):
     _visit(page, handled, route)
     # the start-up splash sits over the page until it's dismissed
-    page.evaluate(
-        "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-    )
+    page.evaluate("() => document.getElementById('splash-dismiss').click()")
     page.evaluate(f"async () => {{ await {call}; }}")
     page.wait_for_function(OPEN, timeout=5000)
     settle(page, handled)

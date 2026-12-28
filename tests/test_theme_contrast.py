@@ -42,6 +42,8 @@ module, where playwright or its Chromium is not installed.
 """
 
 import re
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -349,7 +351,25 @@ def browser_fixture():
 _HOP_BY_HOP = {"content-length", "content-encoding", "transfer-encoding", "connection"}
 
 
-def _served_by(client, handled, served):
+def legacy_navigation(html):
+    """Restore only the original toolbar and menu in the legacy browser suite.
+
+    Insert the fixture before bootstrap.js binds its real event listeners.
+    The native portfolio test uses the unmodified document and its own origin.
+    """
+    fixture = Path(__file__).parent / "fixtures" / "legacy_navigation.html"
+    toolbar, sidebar = fixture.read_text(encoding="utf-8").split(
+        '<ul class="nav-links">'
+    )
+    start = html.index('<button class="tb-btn" data-nav="#/portfolio/activity">')
+    end = html.index('<div id="search-results"', start)
+    html = html[:start] + toolbar + html[end:]
+    start = html.index('<ul class="nav-links">') + len('<ul class="nav-links">')
+    end = html.index("</ul>", start) + len("</ul>")
+    return html[:start] + sidebar + html[end:]
+
+
+def _served_by(client, handled, served, *, origin=ORIGIN, legacy=False):
     """Every request the page makes, answered by the app through the test
     client, which is signed in to the company above, except the paths in
     `served`, answered with that body. Anything off the origin (web fonts
@@ -358,7 +378,7 @@ def _served_by(client, handled, served):
     def serve(route):
         req = route.request
         url = urlsplit(req.url)
-        if f"{url.scheme}://{url.netloc}" != ORIGIN:
+        if f"{url.scheme}://{url.netloc}" != origin:
             return route.abort()
         target = url.path + (f"?{url.query}" if url.query else "")
         if req.method == "GET" and url.path in served:
@@ -373,23 +393,92 @@ def _served_by(client, handled, served):
             req.method, target, headers=headers, content=req.post_data_buffer
         )
         handled.append(target)
+        body = resp.content
+        if (
+            legacy
+            and req.method == "GET"
+            and url.path == "/"
+            and resp.status_code == 200
+        ):
+            body = legacy_navigation(resp.text).encode()
         route.fulfill(
             status=resp.status_code,
             headers={
                 k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP
             },
-            body=resp.content,
+            body=body,
         )
 
     return serve
 
 
+@pytest.fixture(name="portfolio_page")
+def portfolio_page_fixture(browser, client):
+    """Native BBRE shell and API on a disposable company, with no legacy hooks."""
+    # Like localhost, HTTPS supports crypto.randomUUID for command keys.
+    origin = "https://bbre.test"
+    page = browser.new_page(viewport={"width": 1500, "height": 980})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.context.route("**/*", _served_by(client, [], {}, origin=origin))
+    try:
+        page.goto(f"{origin}/")
+        page.locator("#splash-dismiss").click()
+        page.wait_for_selector(".re-workspace")
+        yield page
+        assert not errors, errors
+    finally:
+        page.close()
+
+
+# The suite's browser is a Linux one, whatever machine runs it: the app reads
+# navigator.platform for its shortcuts and their labels (Alt+← and "Alt+B" here,
+# ⌘[ and "⌥B" on a Mac), and the keyboard tests press and read the Linux ones.
+# On a Mac host Playwright's Chromium said MacIntel, and sixteen of them were
+# failing on macOS. A test that wants the Mac's keys sets
+# the platform itself, as the keyboard tests do, and `HOST_PLATFORM` is what
+# the browser really is, for a click the browser itself answers to (a new tab).
+# (a statement, not a function: an init script is run as source, not called)
+LINUX_PLATFORM = """Object.defineProperty(Navigator.prototype, 'platform',
+    { get: () => 'Linux x86_64', configurable: true });"""
+HOST_PLATFORM = {"darwin": "MacIntel", "win32": "Win32"}.get(
+    sys.platform, "Linux x86_64"
+)
+
+
+def legacy_page(browser, **kwargs):
+    """Real legacy screens with their pre-fork navigation and Linux key labels."""
+    page = browser.new_page(**kwargs)
+    page.add_init_script(LINUX_PLATFORM)
+    # The dashboard retained by BBRE is the home page the old tests exercise.
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+        if (window.App && typeof DashboardPage !== 'undefined') {
+            App.routes['/'] = {page: 'dashboard', label: 'Dashboard',
+                               render: () => DashboardPage.render()};
+        }
+    }, { once: true });""")
+    return page
+
+
+def _platform(page, platform):
+    """The platform the page says it is, from here on, with the labels that
+    read it redrawn."""
+    page.evaluate(
+        """(p) => { Object.defineProperty(Navigator.prototype, 'platform',
+            { get: () => p, configurable: true });
+            if (window.App && App.labelBack) App.labelBack(); }""",
+        platform,
+    )
+
+
 def _open(browser, client, served=None):
     handled = []
     # the gate's window: 1500 x 980
-    page = browser.new_page(viewport={"width": 1500, "height": 980})
-    page.route(
-        "**/*", _served_by(client, handled, SERVED if served is None else served)
+    page = legacy_page(browser, viewport={"width": 1500, "height": 980})
+    # Route popups too. Otherwise a new tab might never reach the test app.
+    page.context.route(
+        "**/*",
+        _served_by(client, handled, SERVED if served is None else served, legacy=True),
     )
     page.goto(f"{ORIGIN}/")
     page.wait_for_function("window.App && document.readyState === 'complete'")
@@ -436,6 +525,19 @@ def _theme(page, theme):
                    .forEach(a => a.finish())""")
 
 
+def _toggle_to(page, handled, theme):
+    """Repaint charts with the toolbar's theme event before judging contrast (#814)."""
+    page.evaluate(
+        """(theme) => {
+            const current = document.documentElement.dataset.theme || 'light';
+            if (current !== theme) App.toggleTheme();
+        }""",
+        theme,
+    )
+    _theme(page, theme)
+    settle(page, handled)
+
+
 def test_the_gate_pages_and_the_splash_meet_aa_in_both_themes(browser, company):
     """The gate's sequence: its six pages, and the dashboard, in dark and
     then light, with the splash still up behind them as the gate leaves it;
@@ -444,13 +546,13 @@ def test_the_gate_pages_and_the_splash_meet_aa_in_both_themes(browser, company):
     try:
         pages = {}
         for theme in ("dark", "light"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             for route in GATE_ROUTES + ("#/",):
                 _visit(page, handled, route)
                 pages[(theme, route)] = page.evaluate(SWEEP)
         splash = {}
         for theme in ("light", "dark"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             page.evaluate(
                 """() => { document.getElementById('splash').classList.remove('hidden');
                            const t = document.getElementById('splash-terms');
@@ -502,20 +604,20 @@ def test_every_page_and_notice_meets_aa_in_both_themes(browser, company, books):
         for route in routes:
             _visit(page, handled, route)
             for theme in ("dark", "light"):
-                _theme(page, theme)
+                _toggle_to(page, handled, theme)
                 pages[(theme, route)] = page.evaluate(PAGE_SWEEP)
         # the global search's dropdown
         page.fill("#global-search", "an")
         page.wait_for_selector("#search-results .search-item")
         for theme in ("dark", "light"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             pages[(theme, "search")] = page.evaluate(
                 sweep_of("document.getElementById('search-results')")
             )
         page.fill("#global-search", "")
         notices = {}
         for theme in ("light", "dark"):
-            _theme(page, theme)
+            _toggle_to(page, handled, theme)
             page.evaluate("""() => { toast('Invoice saved', 'success');
                            toast('Could not save the invoice', 'error');
                            toast('Opening the report', 'info'); }""")

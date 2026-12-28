@@ -36,11 +36,11 @@ config = context.config
 # pass an explicit URL via config.attributes — that wins, so a per-company
 # migration never gets clobbered by the process-wide DATABASE_URL.
 # Otherwise, override sqlalchemy.url from DATABASE_URL env var (Docker).
-_url_override = config.attributes.get("database_url")
+_url_override = config.attributes.get("database_url") or os.getenv("DATABASE_URL")
 if _url_override:
-    config.set_main_option("sqlalchemy.url", _url_override)
-elif os.getenv("DATABASE_URL"):
-    config.set_main_option("sqlalchemy.url", os.environ["DATABASE_URL"])
+    # Alembic passes ini options through ConfigParser interpolation. Preserve
+    # literal percent signs in company paths and URL-encoded connection fields.
+    config.set_main_option("sqlalchemy.url", _url_override.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # disable_existing_loggers=False: alembic also runs in-process (desktop
@@ -50,8 +50,8 @@ elif os.getenv("DATABASE_URL"):
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-from app.database import Base
-from app.models import *  # noqa: F401,F403 — import all models for autogenerate
+from app.database import Base  # noqa: E402 - load the environment first
+from app.models import *  # noqa: E402,F401,F403 — import all models for autogenerate
 
 target_metadata = Base.metadata
 

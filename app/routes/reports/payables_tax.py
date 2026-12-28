@@ -358,75 +358,40 @@ def ap_aging(as_of_date: date = Query(default=None), db: Session = Depends(get_d
 
 @router.get("/1099-summary")
 def report_1099_summary(
-    year: int = Query(default=None),
+    year: int = Query(default=None, ge=1, le=9999),
     db: Session = Depends(get_db),
 ):
-    """1099 Summary: total payments to 1099 vendors for a year."""
-    if not year:
-        year = date.today().year
+    """Use the NEC worksheet's payment population and amount screen."""
+    from app.services.form_1099 import annual_review
 
-    from app.models.bills import BillPayment, BillPaymentAllocation
-
-    from app.services.form_1099 import is_1099_vendor
-
-    # The same rule as the 1099-NEC / 1096, so a vendor on this summary is
-    # on those forms too (NEC type).
-    vendors_1099 = db.query(Vendor).filter(is_1099_vendor()).all()
-    if not vendors_1099:
-        return {"year": year, "items": [], "total": 0, "vendors_above_threshold": 0}
-
-    # Single query: sum bill payment allocations grouped by vendor for the year.
-    # Replaces a query-per-vendor loop that made this O(N) in DB round-trips.
-    totals_by_vendor = dict(
-        db.query(
-            BillPayment.vendor_id,
-            sqlfunc.coalesce(sqlfunc.sum(BillPaymentAllocation.amount), 0),
-        )
-        .join(
-            BillPaymentAllocation,
-            BillPaymentAllocation.bill_payment_id == BillPayment.id,
-        )
-        .filter(sqlfunc.extract("year", BillPayment.date) == year)
-        # a voided payment keeps its allocation rows (the void restores the
-        # bills' balances and flags the payment); it is not money paid (#287)
-        .filter(BillPayment.is_voided.isnot(True))
-        .group_by(BillPayment.vendor_id)
-        .all()
-    )
-
+    review = annual_review(db, year or date.today().year)
     items = []
-    total = Decimal(0)
-    above_threshold = 0
-    missing_w9 = 0  # reportable, and no W-9 on file (#257)
-
-    for vendor in vendors_1099:
-        vendor_total = Decimal(str(totals_by_vendor.get(vendor.id, 0) or 0))
-        total += vendor_total
-        flagged = vendor_total >= 600
-        if flagged:
-            above_threshold += 1
-            if not vendor.w9_on_file:
-                missing_w9 += 1
-
+    for vendor in review["vendors"]:
         items.append(
-            {
-                "vendor_id": vendor.id,
-                "vendor_name": vendor.name,
-                "tax_id": vendor.tax_id or "",
-                "vendor_1099_type": vendor.vendor_1099_type or "NEC",
-                "total_paid": float(vendor_total),
-                "above_threshold": flagged,
-                "w9_on_file": bool(vendor.w9_on_file),
-            }
+            dict(
+                vendor_id=vendor["vendor_id"],
+                vendor_name=vendor["name"],
+                tax_id=vendor["tax_id"],
+                vendor_1099_type=vendor["vendor_1099_type"],
+                total_paid=vendor["total_paid"],
+                above_threshold=vendor["reportable"],
+                threshold_records=vendor["threshold_records"],
+                combined_paid=vendor["combined_paid"],
+                w9_on_file=vendor["w9_on_file"],
+            )
         )
-
     items.sort(key=lambda x: x["total_paid"], reverse=True)
-
     return {
-        "year": year,
+        "year": review["year"],
         "items": items,
-        "total": float(total),
-        "vendors_above_threshold": above_threshold,
-        "vendors_missing_w9": missing_w9,
-        "threshold": 600.0,
+        "total": sum(row["total_paid"] for row in items),
+        "vendors_above_threshold": review["transmittal"]["form_count"],
+        "vendors_missing_w9": (
+            sum(1 for row in items if row["above_threshold"] and not row["w9_on_file"])
+            if review["threshold"] is not None
+            else None
+        ),
+        "threshold": review["threshold"],
+        "currency": review["currency"],
+        "scope": review["scope"],
     }

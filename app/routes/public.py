@@ -15,6 +15,7 @@ from app.models.invoices import Invoice
 from app.services.payments import enabled_providers, get_provider, provider_settings
 from app.services.payments.recorder import record_provider_payment
 from app.services.settings_service import get_all_settings as get_settings
+from app.services.settings_service import redact_secrets
 
 router = APIRouter(tags=["public"])
 
@@ -100,7 +101,7 @@ def public_payment_page(
     template = _jinja_env.get_template("public_pay.html")
     html = template.render(
         inv=invoice,
-        company=settings,
+        company=redact_secrets(settings),
         providers=providers,
         payment_status=payment_status,
         payment_pending=(status == "success" and not verified_success),

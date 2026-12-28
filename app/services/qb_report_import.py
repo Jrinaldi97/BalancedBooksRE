@@ -487,6 +487,36 @@ def _group_blocks(rows, cols, start, header_type, skipped=None):
     return blocks
 
 
+def _prior_copy(db, remaining, kind, day, description, bank_id, total):
+    """Consume at most the copies already held when this upload started.
+
+    Each distinct account and signed movement has its own count. A second
+    identical block in the same report can be a second genuine payment.
+    """
+    from app.models.transactions import Transaction, TransactionLine
+
+    key = (kind, day, description, bank_id, total)
+    if key not in remaining:
+        side = TransactionLine.debit if kind == "deposit" else TransactionLine.credit
+        remaining[key] = (
+            db.query(Transaction.id)
+            .join(TransactionLine, TransactionLine.transaction_id == Transaction.id)
+            .filter(
+                Transaction.source_type == kind,
+                Transaction.date == day,
+                Transaction.description == description,
+                TransactionLine.account_id == bank_id,
+                side == total,
+            )
+            .distinct()
+            .count()
+        )
+    if not remaining[key]:
+        return False
+    remaining[key] -= 1
+    return True
+
+
 def import_deposit_report(db: Session, csv_text: str) -> dict:
     """Import a QB Deposit Detail report CSV as deposit journal entries."""
     result = {"deposits": 0, "duplicates_skipped": 0, "errors": [], "warnings": []}
@@ -497,6 +527,7 @@ def import_deposit_report(db: Session, csv_text: str) -> dict:
         return result
 
     skipped_types = {}
+    remaining = {}
     for block in _group_blocks(rows, cols, header_idx, "Deposit", skipped_types):
         sp = db.begin_nested()
         try:
@@ -531,22 +562,8 @@ def import_deposit_report(db: Session, csv_text: str) -> dict:
                     "export the report with all its rows"
                 )
 
-            # Dedup: no document number on a deposit — match on date +
-            # bank + total among imported/manual deposits. Two identical
-            # same-day deposits to one account would collide; rare, and
-            # reported as a skip rather than silently doubled.
-            from app.models.transactions import Transaction
-
-            existing = (
-                db.query(Transaction)
-                .filter(
-                    Transaction.source_type == "deposit",
-                    Transaction.date == dep_date,
-                    Transaction.description == f"Deposit to {bank.name} ({total})",
-                )
-                .first()
-            )
-            if existing:
+            desc = f"Deposit to {bank.name} ({total})"
+            if _prior_copy(db, remaining, "deposit", dep_date, desc, bank.id, total):
                 sp.rollback()
                 result["duplicates_skipped"] += 1
                 continue
@@ -571,7 +588,7 @@ def import_deposit_report(db: Session, csv_text: str) -> dict:
             create_journal_entry(
                 db,
                 dep_date,
-                f"Deposit to {bank.name} ({total})",
+                desc,
                 journal_lines,
                 source_type="deposit",
             )
@@ -617,6 +634,7 @@ def import_check_report(db: Session, csv_text: str) -> dict:
         return result
 
     skipped_types = {}
+    remaining = {}
     for block in _group_blocks(rows, cols, header_idx, "Check", skipped_types):
         sp = db.begin_nested()
         try:
@@ -666,21 +684,7 @@ def import_check_report(db: Session, csv_text: str) -> dict:
             desc = f"Check {num} - {payee}" if num else f"Check - {payee}"
             if memo:
                 desc += f" ({memo})"
-            # Dedup on (date, description, source_type). Two same-day
-            # checks to one payee with identical memo and number would
-            # collide — reported as a skip.
-            from app.models.transactions import Transaction
-
-            existing = (
-                db.query(Transaction)
-                .filter(
-                    Transaction.source_type == "check",
-                    Transaction.date == chk_date,
-                    Transaction.description == desc,
-                )
-                .first()
-            )
-            if existing:
+            if _prior_copy(db, remaining, "check", chk_date, desc, bank.id, total):
                 sp.rollback()
                 result["duplicates_skipped"] += 1
                 continue

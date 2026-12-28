@@ -1,9 +1,10 @@
 """The page in a real browser: what a node probe cannot see (layout, focus,
 scrolling, the address bar), checked in playwright's Chromium.
 
-The page is the real index.html with the real scripts and stylesheets; the
-API answers from the fixtures below. Skipped, as one module, where playwright
-or its Chromium is not installed.
+The native portfolio test uses the production shell and API with a disposable
+company. The inherited SlowBooks screen tests run with their old navigation
+and the API examples below. Skipped, as one module, where Playwright or its
+Chromium is unavailable.
 
 - F22, the remainder (2.18.0 gate, macbase1): a customer's 120-character
   name sized the Customer select, and the Edit Invoice form's second column
@@ -34,6 +35,13 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
+
+from tests.test_balancedbooks_portfolio import portfolio as _portfolio  # noqa: E402
+from tests.test_theme_contrast import (  # noqa: E402,F401
+    legacy_navigation,
+    legacy_page,
+    portfolio_page_fixture,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = "http://slowbooks.test"
@@ -178,12 +186,139 @@ def browser():
         chromium.close()
 
 
+def test_native_portfolio_bank_import_review_and_statements(portfolio_page):
+    """Exercise the actual BBRE navigation and book with synthetic bank evidence."""
+    page = portfolio_page
+    expect = sync_api.expect
+    dialog = page.get_by_role("dialog")
+    content = page.locator(".re-workspace")
+    expect(page.locator("#global-search")).to_be_hidden()
+    expect(page.locator(".re-welcome")).to_be_visible()
+    page.locator('#sidebar a[data-page="portfolio-setup"]').click()
+
+    def add(kind, fields):
+        page.get_by_role("button", name=f"Add {kind}", exact=True).click()
+        for label, value in fields.items():
+            dialog.get_by_label(label).fill(value)
+        dialog.get_by_role("button", name="Save").click()
+        expect(dialog).to_have_count(0)
+
+    add("entity", {"Entity name": "Example Holdings", "Short code": "EXH"})
+    expect(content).to_contain_text("Example Holdings")
+    add(
+        "property",
+        {
+            "Property name": "Example Suites",
+            "Short code": "SUITES",
+            "Address": "1 Sample Way",
+        },
+    )
+    expect(content).to_contain_text("1 Sample Way")
+    day = page.locator('.re-filters input[type="date"]').first.input_value()
+    add(
+        "bank account",
+        {
+            "Bank account name": "Operating",
+            "Short code": "OP",
+            "Earliest supported date": day,
+        },
+    )
+    expect(page.locator(".re-filters option", has_text="Operating")).to_have_count(1)
+
+    csv = (
+        "sep=;\r\nDate;Description;Amount\r\n"
+        f"{day};Rent receipt;120.00\r\n{day};Water bill;-14.67\r\n"
+    )
+    for expected_count in (2, 0):
+        page.get_by_role("button", name="Import bank data").click()
+        dialog.locator('input[type="file"]').set_input_files(
+            {"name": "sample.csv", "mimeType": "text/csv", "buffer": csv.encode()}
+        )
+        dialog.get_by_role("button", name="Preview", exact=True).click()
+        expect(dialog).to_contain_text("2 bank movements")
+        expect(dialog).to_contain_text("-$14.67")
+        with page.expect_response("**/api/portfolio/commands") as response:
+            dialog.get_by_role("button", name="Import bank rows").click()
+        assert response.value.json()["count"] == expected_count
+        expect(dialog).to_have_count(0)
+
+    page.locator('#sidebar a[data-page="portfolio-activity"]').click()
+    expect(content).to_contain_text("Imported bank activity")
+    expect(page.locator(".re-table tbody tr")).to_have_count(2)
+    expect(page.locator(".re-table tr", has_text="Rent receipt")).to_contain_text(
+        "$120.00"
+    )
+    row = page.locator(".re-table tr", has_text="Water bill")
+    row.get_by_role("button", name="Classify").click()
+    dialog.get_by_label("What supports this classification?").fill(
+        "Synthetic vendor statement requires review."
+    )
+    dialog.get_by_role("button", name="Post activity").click()
+    row.get_by_role("button", name="View entry").click()
+    expect(dialog).to_contain_text("$14.67")
+    dialog.get_by_role("button", name="Close").click()
+    page.locator('#sidebar a[data-page="portfolio-review"]').click()
+    expect(content).to_contain_text("Items needing clarification")
+    expect(page.locator(".re-table")).to_contain_text("suspense")
+
+    page.locator('#sidebar a[data-page="portfolio-reports"]').click()
+    expect(content).to_contain_text("Statement checks")
+    expect(content).to_contain_text("-$14.67")
+    with page.expect_response("**/api/portfolio/statements?*") as statement:
+        page.get_by_label("Statement basis").select_option("modified_cash_bank_posting")
+    assert statement.value.json()["basis"] == "modified_cash_bank_posting"
+    expect(content).to_contain_text("-$14.67")
+
+
+def test_native_reader_keeps_bank_evidence_after_changing_tabs(
+    client, db_session, monkeypatch, portfolio_page
+):
+    from tests.test_balancedbooks_portfolio import account, bank_rows, entity
+    from tests.test_rbac_users import _login_as, _mk_user
+
+    page = portfolio_page
+    expect = sync_api.expect
+    day = page.locator('.re-filters input[type="date"]').first.input_value()
+    owner = entity(db_session, "Example")
+    bank = account(db_session, owner, "Operating", "asset", "bank", coverage_start=day)
+    bank_rows(
+        db_session,
+        bank,
+        [dict(date=day, amount_cents=4500, description="Rent", payment_rail="ACH")],
+    )
+    _mk_user(db_session, "viewer", "viewer-password-1", "readonly")
+    _login_as(client, "viewer", "viewer-password-1")
+    monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
+    assert client.get("/api/portfolio/context").json()["connection"][
+        "local_statement_files"
+    ]
+    assert client.post("/api/portfolio/statement-pack/export").status_code == 403
+    page.reload()
+    page.wait_for_selector("body.role-readonly .re-workspace")
+    tabs = page.locator(".re-tabs")
+    tabs.get_by_role("button", name="Bank activity").click()
+    row = page.locator(".re-table tr", has_text="Rent")
+    expect(row).to_contain_text("ACH")
+    expect(row.get_by_role("button")).to_have_count(0)
+    expect(page.get_by_role("button", name="Import bank data")).to_have_count(0)
+    tabs.get_by_role("button", name="Entities & properties").click()
+    expect(page.locator(".re-table", has_text="Example")).to_be_visible()
+    expect(page.get_by_role("button", name="Add entity")).to_have_count(0)
+    tabs.get_by_role("button", name="Financial statements").click()
+    expect(page.get_by_role("button", name="Export report data")).to_be_visible()
+    expect(page.get_by_role("button", name="Save PDF")).to_have_count(0)
+    expect(page.get_by_role("button", name="Save CSV")).to_have_count(0)
+
+
 def _serve(route):
     url = urlsplit(route.request.url)
     if f"{url.scheme}://{url.netloc}" != ORIGIN:
         return route.abort()  # web fonts and the like: not part of the layout
     if url.path == "/":
-        return route.fulfill(path=str(ROOT / "index.html"))
+        return route.fulfill(
+            content_type="text/html",
+            body=legacy_navigation((ROOT / "index.html").read_text(encoding="utf-8")),
+        )
     if url.path.startswith("/static/"):
         f = ROOT / "app" / url.path.lstrip("/")
         return route.fulfill(path=str(f)) if f.is_file() else route.fulfill(status=404)
@@ -196,7 +331,7 @@ def _serve(route):
 def _open_raw(browser, width, height):
     """A page with the app served, before any navigation: for tests of what
     the first load itself does (the splash)."""
-    page = browser.new_page(viewport={"width": width, "height": height})
+    page = legacy_page(browser, viewport={"width": width, "height": height})
     page.route("**/*", _serve)
     return page
 
@@ -877,3 +1012,57 @@ def test_a_general_ledger_account_opens_its_register(browser):
         assert page.evaluate("location.hash").startswith("#/reports/general-ledger?")
     finally:
         page.close()
+
+
+portfolio = _portfolio
+
+
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_native_statement_comparison_and_account_drilldown(
+    portfolio_page, portfolio, monkeypatch, tmp_path, mode
+):
+    from tests.test_balancedbooks_portfolio import journal, ln
+
+    expect = sync_api.expect
+    db, e, bank, expense, income = portfolio
+    journal(db, e, "2026-01-14", [ln(bank, 3094), ln(income, -3094)])
+    journal(db, e, "2026-02-16", [ln(bank, 6264), ln(income, -6264)])
+    journal(db, e, "2026-02-17", [ln(bank, -1407), ln(expense, 1407)])
+    monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
+    monkeypatch.setenv("SLOWBOOKS_DATA_DIR", str(tmp_path))
+    page = portfolio_page
+    page.set_default_timeout(6200)
+    page.evaluate(
+        "(mode)=>{document.documentElement.setAttribute('data-theme',mode);PortfolioPage.state.start='2026-02-01';PortfolioPage.state.end='2026-02-28'}",
+        mode,
+    )
+    page.locator('#sidebar a[data-page="portfolio-reports"]').click()
+    expect(page.locator(".re-workspace")).to_contain_text("$48.57")
+    page.get_by_role("button", name="Compare periods", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    dialog.get_by_label("Comparison from").fill("2026-01-01")
+    dialog.get_by_label("Comparison through").fill("2026-01-31")
+    dialog.get_by_role("button", name="Compare", exact=True).click()
+    compare = page.locator(".re-compare")
+    expect(compare).to_contain_text("$17.63")
+    expect(compare).to_contain_text("$30.94")
+    expect(compare).to_contain_text("$48.57")
+    compare.get_by_role("button", name="View accounts").first.click()
+    expect(dialog).to_contain_text("rent")
+    dialog.get_by_role("button", name=f"$30.94 #{income}").click()
+    details = page.locator("dialog").last
+    expect(details).to_contain_text("2026-01-01 to 2026-01-31")
+    expect(details).to_contain_text("Opening $0.00")
+    expect(details).to_contain_text("Closing $30.94")
+    details.get_by_role("button", name="Close").click()
+    dialog.get_by_role("button", name="Close").click()
+    for fmt in ("csv", "pdf"):
+        page.get_by_role("button", name=f"Save {fmt.upper()}").click()
+        expect(page.locator("#re-notice")).to_contain_text("." + fmt)
+        (file,) = (tmp_path / "Exports").glob("*." + fmt)
+        assert file.stat().st_size > 700
+    page.get_by_role("button", name="Single period").click()
+    expect(compare).to_have_count(0)
+    page.get_by_role("button", name=f"rent #{income}").click()
+    expect(dialog).to_contain_text("Closing $62.64")
+    dialog.get_by_role("button", name="Close").click()

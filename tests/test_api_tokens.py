@@ -251,3 +251,23 @@ def test_token_telemetry_propagates_non_lock_errors(wal_token_store):
     with factory() as db:
         assert db.query(ApiToken).one().last_used_at is None
         assert db.query(AuditLog).count() == 1
+
+
+def test_throttled_usage_is_stored_as_naive_utc(client, db_session):
+    created = _mint(client, "time-check", "readonly")
+    written = []
+
+    def remember(target, value, old, initiator):
+        written.append(value)
+
+    event.listen(ApiToken.last_used_at, "set", remember)
+    try:
+        with _bearer(created["token"]) as peer:
+            assert peer.get("/api/customers").status_code == 200
+            assert peer.get("/api/customers").status_code == 200
+    finally:
+        event.remove(ApiToken.last_used_at, "set", remember)
+    assert len(written) == 1 and written[0].tzinfo is None
+    assert abs(
+        datetime.now(timezone.utc).replace(tzinfo=None) - written[0]
+    ) < timedelta(minutes=1)

@@ -8,6 +8,7 @@ the bank/card ledger account, < 0 a CREDIT, whatever the account type.
 
 from datetime import date, timedelta
 from decimal import Decimal
+from itertools import groupby
 
 from fastapi import HTTPException
 from sqlalchemy import exists
@@ -17,6 +18,7 @@ from app.models.accounts import Account
 from app.models.banking import BankAccount, BankTransaction
 from app.models.transactions import Transaction, TransactionLine
 from app.services.accounting import _q
+from app.services.bank_identity import check_key, numeric_check
 from app.services.bank_posting import post_bank_entry
 from app.services.bank_register import (
     payees_for,
@@ -110,34 +112,78 @@ def _link(bt: BankTransaction, line: TransactionLine, status: str) -> None:
     line.cleared = True
 
 
+def _auto_matches_for_amount(db, account_id, rows):
+    """Reserve exact check references before considering amount/date matches."""
+    candidates_by_day = {}
+    reserved = set()
+    choices = []
+    for bt in rows:
+        if bt.date not in candidates_by_day:
+            candidates_by_day[bt.date] = candidate_lines(
+                db, account_id, bt.amount, bt.date, AUTO_WINDOW_DAYS
+            )
+        candidates = candidates_by_day[bt.date]
+        if not candidates:
+            continue
+        number = check_key(bt.check_number)
+        exact = [
+            c for c in candidates if number and check_key(c["reference"]) == number
+        ]
+        if exact:
+            reserved.update(c["line_id"] for c in exact)
+            choices.append((bt, exact, True))
+        else:
+            if numeric_check(number):
+                candidates = [
+                    c for c in candidates if not numeric_check(c["reference"])
+                ]
+            choices.append((bt, candidates, False))
+
+    # A line must be uniquely nearest in both directions. A tie on either
+    # side stays in the queue. The order of the file cannot settle it.
+    claims = {}
+    for bt, candidates, exact in choices:
+        nearest = []
+        for candidate in candidates:
+            if not exact and candidate["line_id"] in reserved:
+                continue
+            if nearest and candidate["days_off"] > nearest[0]["days_off"]:
+                break
+            nearest.append(candidate)
+        for candidate in nearest:
+            key = candidate["line_id"]
+            days = candidate["days_off"]
+            if key not in claims or days < claims[key][0]:
+                claims[key] = (days, bt if len(nearest) == 1 else None)
+            elif days == claims[key][0]:
+                claims[key] = (days, None)
+
+    for line_id, (_, bt) in claims.items():
+        if bt is not None:
+            yield bt, line_id
+
+
 def auto_match(db: Session, bank_account: BankAccount, rows) -> int:
-    """Link each unmatched statement line to the one nearest ledger line
-    with its amount within ±AUTO_WINDOW_DAYS. A check number narrows to
-    lines carrying it as reference. Two candidates at the same distance is
-    ambiguity, and ambiguity stays unmatched — no guessing."""
+    """Match unambiguous statement and ledger lines within ±AUTO_WINDOW_DAYS.
+
+    Match exact check numbers (ignoring zero padding) before weaker candidates.
+    A different numeric check rules a candidate out.
+    """
     if not bank_account.account_id:
         return 0
-    consumed: set[int] = set()
+    pending = [
+        row
+        for row in rows
+        if row.match_status == "unmatched"
+        and row.amount
+        and not row.transaction_line_id
+    ]
+    pending.sort(key=lambda row: row.amount)
     matched = 0
-    for bt in sorted(rows, key=lambda r: (r.date, r.id)):
-        if bt.match_status != "unmatched":
-            continue
-        cands = candidate_lines(
-            db, bank_account.account_id, bt.amount, bt.date, AUTO_WINDOW_DAYS, consumed
-        )
-        if bt.check_number:
-            by_ref = [c for c in cands if c["reference"] == bt.check_number]
-            if by_ref:
-                cands = by_ref
-        if not cands:
-            continue
-        nearest = [c for c in cands if c["days_off"] == cands[0]["days_off"]]
-        if len(nearest) != 1:
-            continue
-        line = db.query(TransactionLine).get(nearest[0]["line_id"])
-        _link(bt, line, "auto")
-        consumed.add(line.id)
-        matched += 1
+    for _, group in groupby(pending, key=lambda row: row.amount):
+        for bt, line_id in _auto_matches_for_amount(db, bank_account.account_id, group):
+            _link(bt, db.get(TransactionLine, line_id), "auto")
+            matched += 1
     return matched
 
 
@@ -149,6 +195,12 @@ def match(db: Session, bt: BankTransaction, line_id: int) -> BankTransaction:
     if not line or line.account_id != acct.id:
         raise HTTPException(
             status_code=400, detail="That ledger line is not on this account"
+        )
+    if (line.transaction.source_type or "").endswith("_void") or voided_transaction_ids(
+        db, {line.transaction_id}
+    ):
+        raise HTTPException(
+            status_code=400, detail="A voided posting or reversal cannot be matched"
         )
     amount = _q(bt.amount)
     have = line.debit if amount > 0 else line.credit

@@ -12,4 +12,4 @@ a=Analysis([str(root/'balancedbooks_launcher.py')],pathex=[str(root)],datas=data
 p=PYZ(a.pure)
 e=EXE(p,a.scripts,exclude_binaries=True,name='BalancedBooksRE',console=False)
 c=COLLECT(e,a.binaries,a.datas,strip=True,name='BalancedBooksRE')
-app=BUNDLE(c,name='BalancedBooksRE.app',bundle_identifier='com.balancedbooksre.desktop',info_plist={'CFBundleShortVersionString':'2.33.0','CFBundleVersion':'20261214.1','LSMinimumSystemVersion':'14.0','NSHighResolutionCapable':True,'NSDocumentsFolderUsageDescription':'Save accounting statements and exports you request.'})
+app=BUNDLE(c,name='BalancedBooksRE.app',bundle_identifier='com.balancedbooksre.desktop',info_plist={'CFBundleShortVersionString':'2.34.0','CFBundleVersion':'20261228.1','LSMinimumSystemVersion':'14.0','NSHighResolutionCapable':True,'NSDocumentsFolderUsageDescription':'Save accounting statements and exports you request.'})

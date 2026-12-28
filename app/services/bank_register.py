@@ -18,6 +18,7 @@ from app.models.bills import BillPayment
 from app.models.contacts import Customer, Vendor
 from app.models.payments import Payment
 from app.models.transactions import Transaction, TransactionLine
+from app.services.voids import voided_transaction_ids
 
 DEBIT_NORMAL = {AccountType.ASSET, AccountType.EXPENSE, AccountType.COGS}
 
@@ -88,21 +89,6 @@ def balance_as_of(db: Session, account: Account, as_of: date) -> tuple[Decimal, 
     dr, cr = Decimal(str(dr)), Decimal(str(cr))
     balance = (dr - cr) if is_debit_normal(account) else (cr - dr)
     return balance, int(n or 0)
-
-
-def voided_transaction_ids(db: Session, txn_ids) -> set[int]:
-    """Ids among `txn_ids` that a `<type>_void` reversal points at. Voided-
-    ness is derived from the ledger, never a flag (the expenses convention)."""
-    ids = [int(i) for i in txn_ids]
-    if not ids:
-        return set()
-    rows = (
-        db.query(Transaction.source_id)
-        .filter(Transaction.source_type.like("%\\_void", escape="\\"))
-        .filter(Transaction.source_id.in_(ids))
-        .all()
-    )
-    return {r[0] for r in rows}
 
 
 _LINKS = {
@@ -283,6 +269,7 @@ def account_register(
     end: date | None = None,
     class_id: int | None = None,
     job_id: int | None = None,
+    from_zero: bool = False,
 ) -> dict:
     """Every ledger line on `account`, natural-balance running balance,
     period totals, and — when a start date is given — the balance carried
@@ -309,7 +296,7 @@ def account_register(
         in_class = in_job if in_class is None else and_(in_class, in_job)
 
     opening = ZERO
-    if start:
+    if start and not from_zero:
         before = (
             db.query(
                 func.coalesce(func.sum(TransactionLine.debit), 0),

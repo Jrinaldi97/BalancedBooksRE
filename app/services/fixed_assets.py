@@ -3,13 +3,14 @@
 # disposal, CSV import.
 #
 # Depreciation runs are month-granular: a run covers the FULL months
-# between the asset's depreciation start (purchase date, or the day
-# after the last run) and the run date. Straight-line spreads
+# since purchase or the opening balance, less months already covered.
+# The entry keeps the run date. Straight-line spreads
 # (cost - salvage) over the effective life; declining-balance applies
 # the annual rate to current book value. Both cap so book value never
 # drops below salvage.
 # ============================================================================
 
+import calendar
 import csv
 import io
 import logging
@@ -18,11 +19,12 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, literal
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.accounts import Account, AccountType
 from app.models.bills import Bill, BillStatus
-from app.models.transactions import Transaction
+from app.models.transactions import Transaction, TransactionLine
 from app.models.fixed_assets import (
     DepreciationMethod,
     FixedAsset,
@@ -35,6 +37,7 @@ from app.services.accounting import (
     get_opening_balance_equity_id,
 )
 from app.services.bank_register import gl_balance, money_text, voided_transaction_ids
+from app.services.voids import not_voided
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +118,46 @@ def _full_months_between(start: date, end: date) -> int:
     return max(0, months)
 
 
-def period_depreciation(asset: FixedAsset, run_date: date) -> Decimal:
+def _months_after(start: date, months: int) -> date:
+    """First date that _full_months_between counts as `months` elapsed.
+
+    A missing anniversary, such as February 31, rolls to March 1. The
+    following month still uses the original anniversary, March 31.
+    """
+    index = start.year * 12 + start.month - 1 + months
+    year, month = divmod(index, 12)
+    if start.day > calendar.monthrange(year, month + 1)[1]:
+        year, month = divmod(index + 1, 12)
+        return date(year, month + 1, 1)
+    return date(year, month + 1, start.day)
+
+
+def _latest_asset_entries(db: Session, asset_ids, source_type: str) -> dict[int, date]:
+    """Latest unreversed journal date per asset for one kind of posting."""
+    if not asset_ids:
+        return {}
+    return dict(
+        db.query(Transaction.source_id, func.max(Transaction.date))
+        .filter(
+            Transaction.source_type == source_type,
+            Transaction.source_id.in_(asset_ids),
+            not_voided(Transaction.id),
+        )
+        .group_by(Transaction.source_id)
+        .all()
+    )
+
+
+def period_depreciation(
+    asset: FixedAsset, run_date: date, *, anchor: date | None = None
+) -> Decimal:
     """Depreciation to post for the period ending run_date."""
     if asset.status != FixedAssetStatus.REGISTERED:
         return Decimal("0")
-    start = asset.last_depreciation_date or asset.purchase_date
-    months = _full_months_between(start, run_date)
+    anchor = anchor or asset.purchase_date
+    prior = _full_months_between(anchor, asset.last_depreciation_date or anchor)
+    through = _full_months_between(anchor, run_date)
+    months = through - prior
     if months <= 0:
         return Decimal("0")
 
@@ -139,6 +176,9 @@ def period_depreciation(asset: FixedAsset, run_date: date) -> Decimal:
                 detail=f"Asset type '{atype.name}' has no effective life set",
             )
         monthly = (cost - salvage) / (life * 12)
+        # Round cumulative amounts before subtracting. Otherwise the same
+        # months run individually can drift by a cent per run.
+        amount = _q(monthly * through) - _q(monthly * prior)
     else:
         rate = Decimal(str(atype.annual_rate or 0))
         if rate <= 0:
@@ -147,8 +187,7 @@ def period_depreciation(asset: FixedAsset, run_date: date) -> Decimal:
                 detail=f"Asset type '{atype.name}' has no annual rate set",
             )
         monthly = book_value(asset) * rate / 12
-
-    amount = _q(monthly * months)
+        amount = _q(monthly * months)
     return min(amount, _q(depreciable_remaining))
 
 
@@ -162,13 +201,17 @@ def run_depreciation(db: Session, run_date: date) -> dict:
     assets = (
         db.query(FixedAsset)
         .filter(FixedAsset.status == FixedAssetStatus.REGISTERED)
+        .order_by(FixedAsset.id)
+        .with_for_update()
         .all()
     )
+    openings = _latest_asset_entries(db, [a.id for a in assets], "opening_balance")
     posted = 0
     skipped = 0
     total = Decimal("0")
     for asset in assets:
-        amount = period_depreciation(asset, run_date)
+        anchor = openings.get(asset.id, asset.purchase_date)
+        amount = period_depreciation(asset, run_date, anchor=anchor)
         if amount <= 0:
             skipped += 1
             continue
@@ -198,11 +241,138 @@ def run_depreciation(db: Session, run_date: date) -> dict:
         asset.accumulated_depreciation = _q(
             Decimal(str(asset.accumulated_depreciation or 0)) + amount
         )
-        asset.last_depreciation_date = run_date
+        # Keep the unconsumed part-month for the next run (#1802).
+        asset.last_depreciation_date = _months_after(
+            anchor, _full_months_between(anchor, run_date)
+        )
         posted += 1
         total += amount
     db.commit()
     return {"posted": posted, "skipped": skipped, "total": float(_q(total))}
+
+
+def _ledger_balances(db, account_ids, cutoff):
+    """Debit less credit, now and through the actual depreciation entries."""
+    delta = TransactionLine.debit - TransactionLine.credit
+    historical = (
+        func.sum(case((Transaction.date <= cutoff, delta), else_=0))
+        if cutoff
+        else literal(None)
+    )
+    rows = (
+        db.query(Account, func.sum(delta), historical)
+        .outerjoin(TransactionLine, TransactionLine.account_id == Account.id)
+        .outerjoin(Transaction, Transaction.id == TransactionLine.transaction_id)
+        .filter(Account.id.in_(account_ids))
+        .group_by(Account.id)
+        .all()
+    )
+    return {account.id: (account, _q(now), _q(then)) for account, now, then in rows}
+
+
+def reconcile_assets(db: Session) -> dict:
+    """Compare the current asset register with each distinct mapped account.
+
+    Shared mappings count once. Disposed assets drop out of the register
+    but their ledger accounts stay in the comparison (#1588).
+    """
+    rows, active, issues = [], [], []
+    costs, accumulations = defaultdict(Decimal), defaultdict(Decimal)
+    total_cost = total_accum = Decimal("0")
+    types = (
+        db.query(FixedAssetType)
+        .options(selectinload(FixedAssetType.assets))
+        .order_by(FixedAssetType.name)
+        .all()
+    )
+    for t in types:
+        assets = [a for a in t.assets if a.status == FixedAssetStatus.REGISTERED]
+        active.extend(assets)
+        cost = sum((a.purchase_price for a in assets), Decimal("0"))
+        accum = sum((a.accumulated_depreciation for a in assets), Decimal("0"))
+        total_cost += cost
+        total_accum += accum
+        if t.asset_account_id:
+            costs[t.asset_account_id] += cost
+        elif assets:
+            issues.append(f"{t.name} has no fixed asset account.")
+        if t.accumulated_depreciation_account_id:
+            accumulations[t.accumulated_depreciation_account_id] += accum
+        elif assets:
+            issues.append(f"{t.name} has no accumulated depreciation account.")
+        rows.append(
+            dict(
+                asset_type=t.name,
+                asset_count=len(assets),
+                cost=float(cost),
+                accumulated_depreciation=float(accum),
+                book_value=float(cost - accum),
+            )
+        )
+
+    # A run on April 15 can cover whole months through April 1. Its entry
+    # belongs in the ledger snapshot even though the dates differ (#1802).
+    dates = [a.last_depreciation_date for a in active if a.last_depreciation_date]
+    through = max(dates, default=None)
+    entries = _latest_asset_entries(db, [a.id for a in active], "depreciation")
+    cutoff = max([*dates, *entries.values()], default=None)
+    ids = costs.keys() | accumulations.keys()
+    ledger = _ledger_balances(db, ids, cutoff)
+    conflicts = costs.keys() & accumulations.keys()
+    for aid in sorted(conflicts):
+        issues.append(
+            f"Account {aid} is mapped to both cost and accumulated depreciation."
+        )
+    for aid in sorted(ids - ledger.keys()):
+        issues.append(f"Mapped account {aid} is missing.")
+
+    accounts = []
+
+    def compare(kind, register, sign):
+        total = Decimal("0")
+        for aid in sorted(register.keys() - conflicts):
+            if aid not in ledger:
+                continue
+            account, now, then = ledger[aid]
+            amount = sign * now
+            total += amount
+            accounts.append(
+                dict(
+                    kind=kind,
+                    account_id=aid,
+                    account_number=account.account_number,
+                    account_name=account.name,
+                    account_label=f"{account.account_number or ''} {account.name}".strip(),
+                    register_amount=float(register[aid]),
+                    gl_balance=float(amount),
+                    variance=float(amount - register[aid]),
+                    gl_at_last_depr=float(sign * then) if cutoff else None,
+                )
+            )
+        return total
+
+    gl_cost = compare("Cost", costs, 1)
+    gl_accum = compare("Accumulated depreciation", accumulations, -1)
+    gl_net = gl_cost - gl_accum
+    book = total_cost - total_accum
+    return dict(
+        types=rows,
+        total_cost=float(total_cost),
+        total_accumulated=float(total_accum),
+        total_book_value=float(book),
+        gl_reconciliation=dict(
+            register_last_depreciation_date=through.isoformat() if through else None,
+            gl_cutoff_date=cutoff.isoformat() if cutoff else None,
+            accounts=accounts,
+            mapping_issues=issues,
+            gl_total_cost=None if issues else float(gl_cost),
+            gl_total_accumulated=None if issues else float(gl_accum),
+            gl_total_book_value=None if issues else float(gl_net),
+            cost_variance=None if issues else float(gl_cost - total_cost),
+            accum_variance=None if issues else float(gl_accum - total_accum),
+            nbv_variance=None if issues else float(gl_net - book),
+        ),
+    )
 
 
 def _disposal_account_id(db: Session) -> int:
@@ -223,6 +393,31 @@ def _disposal_account_id(db: Session) -> int:
     return acct.id
 
 
+def _check_disposal_date(db: Session, asset: FixedAsset, disposal_date: date):
+    """A disposal removes all depreciation, including the last run's posting.
+
+    An entry dated after the last whole month also sets a lower bound
+    (#1803). A voided entry or a posting for another asset does not.
+    """
+    if disposal_date < asset.purchase_date:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The disposal date cannot precede purchase on {asset.purchase_date}.",
+        )
+    posted = _latest_asset_entries(db, [asset.id], "depreciation").get(asset.id)
+    through = asset.last_depreciation_date
+    if posted and posted > (through or date.min) and disposal_date < posted:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The last depreciation entry is dated {posted}. Use that date or a later one.",
+        )
+    if through and disposal_date < through:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This asset is depreciated through {through}. Use that date or a later one.",
+        )
+
+
 def dispose_asset(
     db: Session,
     asset: FixedAsset,
@@ -234,6 +429,7 @@ def dispose_asset(
     post the residual as gain (credit) or loss (debit) on disposal."""
     if asset.status == FixedAssetStatus.DISPOSED:
         raise HTTPException(status_code=400, detail="Asset is already disposed")
+    _check_disposal_date(db, asset, disposal_date)
     atype = asset.asset_type
     if not atype.asset_account_id:
         raise HTTPException(

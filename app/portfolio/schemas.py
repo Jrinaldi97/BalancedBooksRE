@@ -6,7 +6,8 @@ from datetime import date
 from typing import Literal, Annotated
 from pydantic import ConfigDict, Field, StrictInt, model_validator
 
-Id = Annotated[StrictInt, Field(gt=0)]
+MAX_ID = 2**63 - 1  # SQLite signed ROWID limit
+Id = Annotated[StrictInt, Field(gt=0, le=MAX_ID)]
 Cents = Annotated[StrictInt, Field(ge=0, le=99999999999999)]
 SignedCents = Annotated[StrictInt, Field(ge=-99999999999999, le=99999999999999)]
 
@@ -165,6 +166,13 @@ class BankRow(Input):
     description: str = ""
     reference: str = ""
     external_id: str | None = None
+    external_id_kind: Literal["ofx_fitid"] | None = Field(
+        default=None,
+        description=(
+            "Preserve ofx_fitid from a verified OFX, QFX or QBO preview only. "
+            "Omit for ordinary mapped columns and locally generated IDs."
+        ),
+    )
     payment_rail: PaymentRail | None = None
 
 

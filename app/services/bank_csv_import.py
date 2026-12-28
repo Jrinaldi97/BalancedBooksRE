@@ -19,6 +19,7 @@ import hashlib
 import io
 import logging
 import re
+from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Optional
@@ -26,8 +27,8 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.models.banking import BankTransaction
-from app.services.accounting import _q
-from app.services.bank_rules_engine import apply_bank_rules
+from app.services.bank_identity import check_key
+from app.services.ofx_import import finish_statement_import
 from app.services.safe_errors import DataProblem
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,49 @@ def parse_date(val: str) -> date:
     raise DataProblem(f"Cannot parse date: {val}")
 
 
+class _InvalidAmount(Exception):
+    """Stop the whole file before silently changing or dropping a movement."""
+
+
+def _parse_amount(value: str, row: int) -> Decimal:
+    """Accept US currency notation, including ($25.00), $-25 and 25.00-."""
+    text = value.strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1].strip()
+    elif text.endswith("-"):
+        text = "-" + text[:-1].strip()
+    text = re.sub(r"^([+-]?)\$\s*", r"\1", text)
+    if not re.fullmatch(
+        r"[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?: [0-9]{3})+)"
+        r"(?:\.[0-9]*)?|\.[0-9]+)",
+        text,
+    ):
+        raise _InvalidAmount(
+            f"Check the amount in table row {row}. Use a decimal point and "
+            "commas only for groups of thousands."
+        )
+    amount = Decimal(text.replace(",", "").replace(" ", ""))
+    if (
+        amount.copy_abs() > Decimal("1e12")
+        or len(text.partition(".")[2].rstrip("0")) > 2
+    ):
+        raise _InvalidAmount(
+            f"Check the amount in table row {row}. USD amounts must be in range "
+            "and exact to cents."
+        )
+    return amount.quantize(Decimal("0.01"))
+
+
+def _check_width(extra, row: int) -> None:
+    # An unquoted thousands separator can shift the next fields and leave a
+    # valid but wrong amount even when the displaced final field was blank.
+    if extra:
+        raise _InvalidAmount(
+            f"Unexpected extra columns in table row {row}. "
+            "Check that fields containing commas are quoted."
+        )
+
+
 # ── Format-specific parsers ──────────────────────────────────────────────
 
 
@@ -122,7 +166,8 @@ def parse_chase_checking(reader: csv.DictReader) -> list[dict]:
 
         try:
             txn_date = parse_date(date_str)
-            amount = Decimal(amount_str)
+            _check_width(row.get(None, ()), reader.line_num)
+            amount = _parse_amount(amount_str, reader.line_num)
         except (ValueError, InvalidOperation) as e:
             logger.warning("Skipping chase checking row: %s", e)
             continue
@@ -159,7 +204,8 @@ def parse_chase_credit(reader: csv.DictReader) -> list[dict]:
 
         try:
             txn_date = parse_date(date_str)
-            amount = Decimal(amount_str)
+            _check_width(row.get(None, ()), reader.line_num)
+            amount = _parse_amount(amount_str, reader.line_num)
         except (ValueError, InvalidOperation) as e:
             logger.warning("Skipping chase credit row: %s", e)
             continue
@@ -209,8 +255,11 @@ def parse_paypal(reader: csv.DictReader) -> list[dict]:
 
         try:
             txn_date = parse_date(date_str)
-            gross = Decimal(gross_str)
-            fee = Decimal(fee_str) if fee_str else Decimal("0.00")
+            _check_width(row.get(None, ()), reader.line_num)
+            gross = _parse_amount(gross_str, reader.line_num)
+            fee = (
+                _parse_amount(fee_str, reader.line_num) if fee_str else Decimal("0.00")
+            )
         except (ValueError, InvalidOperation) as e:
             logger.warning("Skipping PayPal row: %s", e)
             continue
@@ -262,8 +311,11 @@ def parse_paypal_new(reader: csv.DictReader) -> list[dict]:
 
         try:
             txn_date = parse_date(date_str)
-            gross = Decimal(gross_str)
-            fee = Decimal(fee_str) if fee_str else Decimal("0.00")
+            _check_width(row.get(None, ()), reader.line_num)
+            gross = _parse_amount(gross_str, reader.line_num)
+            fee = (
+                _parse_amount(fee_str, reader.line_num) if fee_str else Decimal("0.00")
+            )
         except (ValueError, InvalidOperation) as e:
             logger.warning("Skipping PayPal row: %s", e)
             continue
@@ -298,14 +350,6 @@ def parse_paypal_new(reader: csv.DictReader) -> list[dict]:
 _BOFA_STATEMENT_METADATA = ("beginning balance", "ending balance")
 
 
-def _parse_bofa_amount(val: str) -> Decimal:
-    """Parse Bank of America amounts such as ``1,234.56`` or ``($25.00)``."""
-    normalized = val.strip().replace(",", "").replace("$", "")
-    if normalized.startswith("(") and normalized.endswith(")"):
-        normalized = f"-{normalized[1:-1]}"
-    return Decimal(normalized)
-
-
 def parse_bofa_detail(reader: csv.DictReader) -> list[dict]:
     """Parse Bank of America's detailed checking/savings CSV export.
 
@@ -335,7 +379,8 @@ def parse_bofa_detail(reader: csv.DictReader) -> list[dict]:
 
         try:
             txn_date = parse_date(date_str)
-            amount = _parse_bofa_amount(amount_str)
+            _check_width(row.get(None, ()), reader.line_num)
+            amount = _parse_amount(amount_str, reader.line_num)
         except (ValueError, InvalidOperation) as e:
             logger.warning("Skipping Bank of America row: %s", e)
             continue
@@ -504,18 +549,6 @@ def _mapped_date(value: str, order: str) -> date:
     return date(year, month, day)
 
 
-def _parse_amount(value: str) -> Decimal:
-    """1,234.56 · $1,234.56 · -25.00 · (25.00) · 25.00- → Decimal."""
-    text = value.strip().replace(",", "").replace("$", "").replace(" ", "")
-    negative = False
-    if text.startswith("(") and text.endswith(")"):
-        text, negative = text[1:-1], True
-    if text.endswith("-"):
-        text, negative = text[:-1], not negative
-    amount = Decimal(text.lstrip("+"))
-    return _q(-amount if negative else amount)
-
-
 def _clean_mapping(mapping: dict) -> dict:
     """The user's column choices, checked; a DataProblem says what to fix."""
     if not isinstance(mapping, dict):
@@ -604,29 +637,39 @@ def _parse_mapped(lines: list[str], mapping: dict, fmt: str = "generic") -> dict
             **_layout(rows),
         }
     body = rows[1:] if m["has_header"] else rows
-    body = [r for r in body if any((c or "").strip() for c in r)]
     order = _date_order(
         m["date_format"], [_cell(r, m["date"]) for r in body if _cell(r, m["date"])]
     )
     transactions, unread = [], 0
-    for row in body:
+    for number, row in enumerate(body, 2 if m["has_header"] else 1):
         date_str = _cell(row, m["date"])
         if not date_str:
             continue  # a totals or note row
         try:
             txn_date = _mapped_date(date_str, order)
+            if m["has_header"]:
+                _check_width(row[len(rows[0]) :], number)
             if m["amount"] is not None:
                 raw = _cell(row, m["amount"])
                 if not raw:
                     continue
-                amount = _parse_amount(raw)
+                amount = _parse_amount(raw, number)
             else:
                 out_raw = _cell(row, m["debit"])
                 in_raw = _cell(row, m["credit"])
                 if not out_raw and not in_raw:
                     continue
-                money_out = abs(_parse_amount(out_raw)) if out_raw else Decimal("0")
-                money_in = abs(_parse_amount(in_raw)) if in_raw else Decimal("0")
+                money_out = (
+                    abs(_parse_amount(out_raw, number)) if out_raw else Decimal("0")
+                )
+                money_in = (
+                    abs(_parse_amount(in_raw, number)) if in_raw else Decimal("0")
+                )
+                if money_in and money_out:
+                    raise _InvalidAmount(
+                        f"Table row {number} has both money in and money out. "
+                        "Use one movement per row."
+                    )
                 amount = money_in - money_out
         except (ValueError, InvalidOperation):
             unread += 1
@@ -684,6 +727,13 @@ def parse_csv(csv_text: str, mapping: Optional[dict] = None) -> dict:
         plus, for an unknown layout, header_row / sample / has_header /
         suggested.
     """
+    try:
+        return _parse_csv(csv_text, mapping)
+    except _InvalidAmount as problem:
+        return {"format": "unknown", "transactions": [], "error": str(problem)}
+
+
+def _parse_csv(csv_text: str, mapping: Optional[dict]) -> dict:
     # Strip BOM before handing to csv reader
     if csv_text.startswith("\ufeff"):
         csv_text = csv_text[1:]
@@ -767,7 +817,7 @@ def assign_import_ids(fmt: str, transactions: list[dict]) -> None:
     """Assign a deterministic, collision-safe import_id to each parsed row.
 
     CSVs have no FITID, so the id is derived from the row's content:
-    (date, amount, payee|description digest) plus an occurrence counter for
+    (date, amount, payee|description digest, check) plus an occurrence counter for
     rows that are otherwise identical within the same file. This makes
     re-importing the same file (or an overlapping date-range export) skip
     every row it already imported, WITHOUT dropping legitimate duplicates —
@@ -783,12 +833,51 @@ def assign_import_ids(fmt: str, transactions: list[dict]) -> None:
         digest = hashlib.sha256(
             f"{txn.get('payee', '')}|{txn.get('description', '')}".encode()
         ).hexdigest()[:12]
-        key = (txn["date"], txn["amount"], digest)
+        check = check_key(txn.get("check_number"))
+        key = (txn["date"], txn["amount"], digest, check)
         n = occurrences.get(key, 0)
         occurrences[key] = n + 1
+        # Older imports counted every check together. Qualify even the blank
+        # reference so its new index cannot reuse an old cross-check ID.
+        suffix = "." + hashlib.sha256(check.encode()).hexdigest()[:12]
         txn["import_id"] = (
-            f"{prefix}_{txn['date'].isoformat()}_{txn['amount']}_{digest}_{n}"
+            f"{prefix}_{txn['date'].isoformat()}_{txn['amount']:.2f}_{digest}_{n}{suffix}"
         )
+
+
+def _occurrence_key(ident: str, number) -> tuple:
+    """Match the old date/amount/text digest regardless of Decimal scale.
+
+    Some named layouts saved the original precision (e.g. -45, -45.0,
+    -45.000). Preserve the historical digest even when a payee was edited.
+    """
+    try:
+        prefix, day, amount, digest, _ = ident.rsplit("_", 4)
+        amount = Decimal(amount)
+        if amount.is_finite():
+            return prefix, day, amount, digest, check_key(number)
+    except (ValueError, InvalidOperation):
+        pass
+    return ident.rpartition("_")[0], check_key(number)
+
+
+def _csv_occurrences(db, bank_account_id, transactions):
+    """Count prior copies of each line using the actual stored check number.
+
+    A shorter or reordered overlapping export can move a check from occurrence
+    1 to 0. Match each prior copy once, including pre-upgrade IDs, without
+    consuming a different check of the same amount.
+    """
+    if not transactions:
+        return Counter()
+    days = [t["date"] for t in transactions]
+    rows = db.query(BankTransaction.import_id, BankTransaction.check_number).filter(
+        BankTransaction.bank_account_id == bank_account_id,
+        BankTransaction.date.between(min(days), max(days)),
+        BankTransaction.import_source.startswith("csv_", autoescape=True),
+        BankTransaction.import_id.isnot(None),
+    )
+    return Counter(_occurrence_key(ident, number) for ident, number in rows)
 
 
 def import_csv_transactions(
@@ -810,19 +899,14 @@ def import_csv_transactions(
 
     transactions = result["transactions"]
     assign_import_ids(result["format"], transactions)
-    imported = 0
+    existing = _csv_occurrences(db, bank_account_id, transactions)
+    new_rows = []
     skipped = 0
 
     for txn in transactions:
-        existing = (
-            db.query(BankTransaction)
-            .filter(
-                BankTransaction.bank_account_id == bank_account_id,
-                BankTransaction.import_id == txn["import_id"],
-            )
-            .first()
-        )
-        if existing:
+        key = _occurrence_key(txn["import_id"], txn.get("check_number"))
+        if existing[key]:
+            existing[key] -= 1
             skipped += 1
             continue
 
@@ -844,20 +928,11 @@ def import_csv_transactions(
             import_source=f"csv_{result['format']}",
             match_status="unmatched",
         )
-        db.add(bt)
-        imported += 1
+        new_rows.append(bt)
 
-    db.commit()
-
-    matched = 0
-    if imported > 0:
-        apply_bank_rules(db, bank_account_id)
-        from app.services.ofx_import import _auto_match_new
-
-        matched = _auto_match_new(db, bank_account_id)
-
+    matched = finish_statement_import(db, bank_account_id, new_rows)
     return {
-        "imported": imported,
+        "imported": len(new_rows),
         "skipped": skipped,
         "matched": matched,
         "errors": [],

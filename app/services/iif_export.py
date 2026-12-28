@@ -24,6 +24,7 @@ import unicodedata
 from datetime import date
 from decimal import Decimal
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.accounts import Account
@@ -36,6 +37,7 @@ from app.services.addresses import city_line
 from app.services.csv_export import _csv_safe
 from app.services.currency import convert_lines, to_home
 from app.services.iif_common import account_to_iif_type, item_to_iif_type
+from app.services.voids import not_voided
 
 
 def _iif_date(d: date) -> str:
@@ -513,6 +515,12 @@ def _sale_amounts(inv):
     return splits, tax_amt, _home(pairs, _rate(inv))
 
 
+def _live_payment():
+    return Payment.is_voided.is_(False) & or_(
+        Payment.transaction_id.is_(None), not_voided(Payment.transaction_id)
+    )
+
+
 def export_payments(db: Session, date_from: date = None, date_to: date = None) -> str:
     """Export payments as !TRNS/!SPL/ENDTRNS transaction blocks.
 
@@ -529,7 +537,7 @@ def export_payments(db: Session, date_from: date = None, date_to: date = None) -
             joinedload(Payment.deposit_to_account),
             joinedload(Payment.allocations).joinedload(PaymentAllocation.invoice),
         )
-        .filter(Payment.is_voided == False)  # noqa: E712
+        .filter(_live_payment())
     )
 
     if date_from:
@@ -906,15 +914,10 @@ def export_deposits(db: Session, date_from: date = None, date_to: date = None) -
     """Make Deposits entries (journal-only transactions, source_type
     'deposit') as DEPOSIT blocks: TRNS = the bank debit (positive), SPL =
     each source credit (negative)."""
-    from app.models.transactions import Transaction
+    from app.services.undeposited_funds import live_deposits
 
-    q = db.query(Transaction).filter(Transaction.source_type == "deposit")
-    if date_from:
-        q = q.filter(Transaction.date >= date_from)
-    if date_to:
-        q = q.filter(Transaction.date <= date_to)
     lines = _txn_header()
-    for txn in q.order_by(Transaction.date, Transaction.id).all():
+    for txn in live_deposits(db, date_from, date_to):
         debits = [ln for ln in txn.lines if ln.debit and ln.debit > 0]
         credits = [ln for ln in txn.lines if ln.credit and ln.credit > 0]
         if not debits:
@@ -959,7 +962,6 @@ def export_sales_receipts(
     blocks: TRNS = the deposit account (positive), SPL = income per line
     and the tax line (negative) — the shape the importer creates a paid
     invoice + same-day payment from."""
-    from app.models.payments import Payment
     from app.services.control_accounts import find
 
     default_dep = _resolve_account_name(db, find(db, "1200")) or "Undeposited Funds"
@@ -977,21 +979,29 @@ def export_sales_receipts(
         q = q.filter(Invoice.date >= date_from)
     if date_to:
         q = q.filter(Invoice.date <= date_to)
+    # Use the actual allocation. One customer can have multiple receipts
+    # and payments on the same day in different accounts.
+    payments = (
+        db.query(
+            PaymentAllocation.invoice_id,
+            Payment.customer_id,
+            Payment.deposit_to_account_id,
+        )
+        .select_from(PaymentAllocation)
+        .join(Payment, Payment.id == PaymentAllocation.payment_id)
+        .filter(
+            PaymentAllocation.invoice_id.in_(q.with_entities(Invoice.id)),
+            _live_payment(),
+        )
+        .order_by(Payment.id)
+    )
+    deposits = {(invoice, customer): account for invoice, customer, account in payments}
     lines = _txn_header()
     for inv in q.order_by(Invoice.date, Invoice.id).all():
         cls = _class_name(db, inv.class_id)
         cust = inv.customer.name if inv.customer else ""
-        pay = (
-            db.query(Payment)
-            .filter(Payment.customer_id == inv.customer_id, Payment.date == inv.date)
-            .order_by(Payment.id.desc())
-            .first()
-        )
-        dep_name = (
-            _resolve_account_name(db, pay.deposit_to_account_id)
-            if pay and pay.deposit_to_account_id
-            else default_dep
-        )
+        account = deposits.get((inv.id, inv.customer_id))
+        dep_name = _resolve_account_name(db, account) if account else default_dep
         d = _iif_date(inv.date)
         splits, tax, home = _sale_amounts(inv)
         lines += _row(

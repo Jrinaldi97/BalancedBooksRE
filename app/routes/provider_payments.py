@@ -15,6 +15,7 @@
 #     webhooks can't reach 127.0.0.1.
 # ============================================================================
 
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -23,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.invoices import Invoice, InvoiceStatus
+from app.routes.invoices.visibility import require_sender
 from app.services.payments import get_provider, provider_settings
 from app.services.payments.recorder import record_provider_payment
 from app.services.rate_limit import limiter
@@ -33,6 +35,17 @@ class CheckoutSessionRequest(StrictModel):
 
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
+logger = logging.getLogger(__name__)
+
+
+def _provider_error(provider, action: str, error: Exception) -> HTTPException:
+    # A provider can quote part of the rejected credential in its exception.
+    # Keep the operation and exception class, without its text or traceback.
+    logger.warning("%s %s failed (%s)", provider.name, action, type(error).__name__)
+    return HTTPException(
+        status_code=502,
+        detail=f"{provider.display_name} could not complete the {action}. Try again in a moment.",
+    )
 
 
 def _resolve_provider(name: str):
@@ -88,7 +101,10 @@ def create_checkout(
         )
 
     base_url = str(request.base_url).rstrip("/")
-    checkout = provider.create_checkout(invoice, settings, base_url)
+    try:
+        checkout = provider.create_checkout(invoice, settings, base_url)
+    except Exception as exc:
+        raise _provider_error(provider, "checkout", exc) from None
 
     invoice.checkout_provider = provider.name
     invoice.checkout_external_id = checkout.external_id
@@ -111,8 +127,12 @@ async def provider_webhook(
     payload = await request.body()
     try:
         result = provider.verify_webhook(payload, request.headers, settings)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail="Payment webhook could not be verified."
+        ) from None
+    except Exception as exc:
+        raise _provider_error(provider, "webhook verification", exc) from None
 
     if result is None:
         return {"status": "ignored"}
@@ -166,7 +186,10 @@ def check_status(provider_name: str, invoice_id: int, db: Session = Depends(get_
     if not external_id:
         return {"status": "no_checkout"}
 
-    result = provider.poll_status(external_id, settings)
+    try:
+        result = provider.poll_status(external_id, settings)
+    except Exception as exc:
+        raise _provider_error(provider, "payment status check", exc) from None
     if result.status == "paid" and result.amount is not None:
         recorded = record_provider_payment(
             db,
@@ -183,22 +206,12 @@ def check_status(provider_name: str, invoice_id: int, db: Session = Depends(get_
 @router.get("/payment-link/{invoice_id}")
 def get_payment_link(invoice_id: int, request: Request, db: Session = Depends(get_db)):
     """Get the public payment URL for an invoice (provider-agnostic)."""
+    require_sender(request)
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     if not invoice.payment_token:
-        # Making the link writes the invoice's token: a read-only sign-in
-        # reads a link that exists but can't make one (skytech, 2.18.0
-        # gate: this GET was a write the read-only role could reach).
-        from app.routes._roles import current_role
-
-        if current_role(request) == "readonly":
-            raise HTTPException(
-                status_code=403,
-                detail="This invoice has no payment link yet, and a read-only "
-                "sign-in can't make one: ask an administrator or bookkeeper.",
-            )
         invoice.payment_token = str(uuid.uuid4())
         db.commit()
 

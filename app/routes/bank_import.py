@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.banking import BankAccount
 from app.services.ofx_import import (
+    ConflictingBankIdentity,
     EMPTY_TEXT,
     UNREADABLE_TEXT,
     UnreadableStatement,
@@ -104,6 +105,7 @@ async def preview_ofx(file: UploadFile = File(...)):
                 "amount": float(t["amount"]),
                 "payee": t.get("payee", ""),
                 "memo": t.get("memo", ""),
+                "check_number": t.get("check_number"),
             }
             for t in transactions
         ],
@@ -120,8 +122,10 @@ async def import_ofx(
         raise HTTPException(status_code=404, detail="Bank account not found")
 
     transactions = _read_ofx(await read_limited(file, label="Bank file"))
-    result = import_transactions(db, bank_account_id, transactions)
-    return result
+    try:
+        return import_transactions(db, bank_account_id, transactions)
+    except ConflictingBankIdentity as problem:
+        raise HTTPException(status_code=409, detail=problem.user_text) from None
 
 
 def _mapping(raw: Optional[str]) -> Optional[dict]:

@@ -17,6 +17,13 @@ from app.models.accounts import Account, AccountType
 from app.models.transactions import Transaction, TransactionLine
 from app.services.accounting import create_journal_entry
 from app.portfolio import models as m, schemas as s
+from app.portfolio.bank_identity import (
+    can_resolve_duplicate,
+    could_be_same_line,
+    overlap_index,
+    overlapping_ids,
+    source_index,
+)
 from app.portfolio.payees import create_payee, update_payee, assign_payee, assign_payees
 from app.portfolio.outgoing_funding import (
     record_funding_responsibility,
@@ -37,6 +44,8 @@ def fail(code, message, details=None):
 
 
 def get(db, model, ident):
+    if type(ident) is int and not 1 <= ident <= s.MAX_ID:
+        fail("invalid_id", "Choose a positive record ID within the database range")
     obj = db.get(model, ident)
     if obj is None:
         fail("not_found", f"{model.__name__} {ident} does not exist")
@@ -651,7 +660,7 @@ def post(db, data, actor, allocation_journals=(), correction_custody_baselines=N
     return {"event_id": event.id, "code": event.code, "transaction_ids": transactions}
 
 
-def import_bank(db, data, actor):
+def import_bank(db, data, actor, *, issuer_card_id=None):
     sc = scope(db, data.account_id)
     if sc.role not in ("bank", "credit_card"):
         fail("not_bank", "Imports require a bank or credit card account")
@@ -659,10 +668,29 @@ def import_bank(db, data, actor):
         fail("not_bank", "Payment Rail applies only to bank accounts")
     added = []
     duplicates = []
+    possible_duplicates = []
+    overlaps = None
     occurrences = defaultdict(int)
-    for number, row in enumerate(data.rows, 2):
+    records, known = source_index(db, data)
+    for number, row, key in records:
         if row.amount_cents == 0:
             fail("zero_amount", f"Row {number} has no movement")
+        if row.external_id is not None and (
+            not row.external_id or row.external_id != row.external_id.strip()
+        ):
+            fail(
+                "bank_identity",
+                f"Row {number} needs a nonblank, unpadded transaction ID",
+            )
+        if row.external_id_kind and (
+            not row.external_id
+            or not data.source_name.lower().endswith((".ofx", ".qfx", ".qbo"))
+            or row.source_sheet is not None
+        ):
+            fail(
+                "bank_identity",
+                f"Row {number} needs a bank FITID from an OFX, QFX or QBO statement",
+            )
         fingerprint = digest(
             [
                 row.date.isoformat(),
@@ -672,52 +700,6 @@ def import_bank(db, data, actor):
             ]
         )
         occurrences[fingerprint] += 1
-        legacy_key = f"{data.source_sha256}:{number}"
-        key = (
-            "id:" + row.external_id
-            if row.external_id
-            else (
-                f"{data.source_sha256}:sheet:{digest(row.source_sheet)}:{number}"
-                if row.source_sheet is not None
-                else legacy_key
-            )
-        )
-        old = (
-            db.query(m.BankObservation)
-            .filter_by(account_id=data.account_id, source_key=key)
-            .first()
-        )
-        if old is None and not row.external_id and row.source_sheet is not None:
-            # Before sheet-scoped identities, XLSX rows used SHA:index. Reuse
-            # those immutable rows only for the same original selected sheet.
-            legacy = (
-                db.query(m.BankObservation)
-                .filter_by(account_id=data.account_id, source_key=legacy_key)
-                .first()
-            )
-            if legacy is not None and legacy.source.get("sheet") == row.source_sheet:
-                old = legacy
-        if old:
-            if old.fingerprint != fingerprint:
-                fail(
-                    "conflicting_source",
-                    f"Bank identity {key} has conflicting contents",
-                )
-            if row.payment_rail is not None and row.payment_rail != old.payment_rail:
-                fail(
-                    "conflicting_payment_rail",
-                    "Use set_payment_rail to change an existing bank transaction",
-                )
-            duplicates.append(old.id)
-            continue
-        possible = (
-            db.query(m.BankObservation)
-            .filter_by(account_id=data.account_id, fingerprint=fingerprint)
-            .all()
-        )
-        cross_file = [
-            r for r in possible if r.source.get("sha256") != data.source_sha256
-        ]
         obs = m.BankObservation(
             account_id=data.account_id,
             date=row.date,
@@ -737,20 +719,47 @@ def import_bank(db, data, actor):
                 "physical_row": row.physical_row,
                 "sheet": row.source_sheet,
                 "provider_transaction_id": row.external_id,
+                **(
+                    {"external_id_kind": row.external_id_kind}
+                    if row.external_id_kind
+                    else {}
+                ),
+                **({"card_id": issuer_card_id} if issuer_card_id else {}),
                 "occurrence": occurrences[fingerprint],
             },
-            status="possible_duplicate" if cross_file else "imported",
         )
+        old = known.get(key)
+        if old:
+            if not could_be_same_line(old, obs):
+                fail(
+                    "conflicting_source",
+                    f"Row {number} conflicts with the source of observation {old.id}",
+                )
+            if row.payment_rail is not None and row.payment_rail != old.payment_rail:
+                fail(
+                    "conflicting_payment_rail",
+                    "Use set_payment_rail to change an existing bank transaction",
+                )
+            duplicates.append(old.id)
+            continue
+        if overlaps is None:
+            overlaps = overlap_index(db, data)
+        cross_file = overlapping_ids(overlaps, obs)
+        obs.status = "possible_duplicate" if cross_file else "imported"
         db.add(obs)
         db.flush()
+        if row.external_id:
+            # A provider ID repeated later in this command must see this row.
+            known[key] = obs
         added.append(obs.id)
         if cross_file:
+            possible_duplicates.append(obs.id)
             db.add(
                 m.ReviewItem(
                     code="possible_duplicate",
                     entity_id=sc.entity_id,
                     observation_id=obs.id,
-                    detail=f"Overlapping export may repeat bank observations {[r.id for r in cross_file]}; confirm identity before posting.",
+                    detail=f"Overlapping export may repeat bank observations {cross_file}; confirm identity before posting.",
                 )
             )
         if sc.coverage_start and row.date < sc.coverage_start:
@@ -758,7 +767,12 @@ def import_bank(db, data, actor):
                 "before_opening",
                 f"Row {number} predates the account opening cutoff; rebuild the opening explicitly",
             )
-    return {"observation_ids": added, "duplicate_ids": duplicates, "count": len(added)}
+    return {
+        "observation_ids": added,
+        "duplicate_ids": duplicates,
+        "possible_duplicate_ids": possible_duplicates,
+        "count": len(added),
+    }
 
 
 def unposted(db, ident, distinct=False):
@@ -780,6 +794,8 @@ def unposted(db, ident, distinct=False):
 
 def post_bank(db, data, actor):
     obs = unposted(db, data.observation_id, data.duplicate_resolution == "distinct")
+    if obs.status == "possible_duplicate" and not data.rationale.strip():
+        fail("duplicate_identity", "Explain why the movement is distinct")
     sc = scope(db, obs.account_id)
     offset = data.offset_account_id or control(
         db,
@@ -849,6 +865,13 @@ def post_bank(db, data, actor):
         actor,
     )
     obs.event_id = result["event_id"]
+    if obs.status == "possible_duplicate":
+        for review in db.query(m.ReviewItem).filter_by(
+            observation_id=obs.id, code="possible_duplicate", status="open"
+        ):
+            review.status = "resolved"
+            review.resolution = f"Distinct bank activity: {data.rationale}"
+            review.resolved_event_id = obs.event_id
     obs.status = "posted"
     if target.role.startswith("suspense"):
         db.add(
@@ -1710,6 +1733,7 @@ def execute(db, command, actor="codex"):
             "reopen_review",
             "retype_review",
             "resolve_review",
+            "resolve_duplicate",
             "classify_card_purchase",
             "classify_card_merchant_credit",
             "classify_card_failed_pair",
@@ -1724,7 +1748,14 @@ def execute(db, command, actor="codex"):
         from contextlib import nullcontext
         from app.portfolio.review_effects import ReviewEffects
 
-        tracked = tracked or command.operation == "batch"
+        tracked = (
+            tracked
+            or command.operation == "batch"
+            or (
+                command.operation == "post_bank"
+                and data.duplicate_resolution == "distinct"
+            )
+        )
         try:
             with ReviewEffects(db) if tracked else nullcontext() as effects:
                 result = OPERATIONS[command.operation](db, data, actor)
@@ -1765,18 +1796,14 @@ def execute(db, command, actor="codex"):
 def resolve_duplicate(db, data, actor):
     obs = unposted(db, data.observation_id, True)
     original = get(db, m.BankObservation, data.original_id)
-    if (
-        obs.id == original.id
-        or obs.account_id != original.account_id
-        or obs.fingerprint != original.fingerprint
-    ):
+    if not data.evidence.strip() or not can_resolve_duplicate(db, obs, original):
         fail(
             "duplicate_identity",
-            "Duplicate resolution requires the same account and bank facts",
+            "Duplicate resolution requires evidence, a retained original and compatible bank identities and facts",
         )
     obs.status = "duplicate"
     for review in db.query(m.ReviewItem).filter_by(
-        observation_id=obs.id, status="open"
+        observation_id=obs.id, code="possible_duplicate", status="open"
     ):
         review.status = "resolved"
         review.resolution = f"Duplicate of observation {original.id}: {data.evidence}"
@@ -2186,27 +2213,43 @@ def transfer_property_allocation(db, data, actor):
     )
 
 
+def _asset_date(inputs, field):
+    value = inputs.get(field)
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        fail("asset_date", f"Use a supported YYYY-MM-DD date for {field}")
+
+
 def depreciate(db, data, actor):
+    """Post the approved cents. Do not infer a life or catch-up amount."""
     schedule = get(db, m.Schedule, data.schedule_id)
     if schedule.kind != "asset":
         fail("asset_schedule", "Choose an approved asset schedule")
     inputs = schedule.inputs
-    if inputs.get("asset_kind") == "land":
+    if str(inputs.get("asset_kind", "")).strip().casefold() == "land":
         fail("nondepreciable", "Land is not depreciable")
     cost = inputs.get("cost_cents")
     salvage = inputs.get("salvage_cents", 0)
-    if type(cost) is not int or type(salvage) is not int or cost < salvage:
+    if type(cost) is not int or type(salvage) is not int or not 0 <= salvage <= cost:
         fail(
             "asset_inputs",
-            "Asset schedule needs supported integer-cent cost and salvage values",
+            "Asset schedule needs nonnegative integer-cent cost and salvage no greater than cost",
         )
-    if not inputs.get("available_for_use") or data.date < date.fromisoformat(
-        inputs["available_for_use"]
-    ):
+    available = _asset_date(inputs, "available_for_use")
+    purchased = _asset_date(inputs, "purchase_date")
+    disposed = _asset_date(inputs, "disposal_date")
+    if not available or data.date < available:
         fail(
             "asset_date",
             "Depreciation cannot precede the supported available-for-use date",
         )
+    if purchased and data.date < purchased:
+        fail("asset_date", f"Depreciation cannot precede purchase on {purchased}")
+    if disposed and data.date > disposed:
+        fail("asset_date", f"Depreciation cannot follow disposal on {disposed}")
     exp = scope(db, data.expense_account_id, schedule.entity_id)
     acc = scope(db, data.accumulated_account_id, schedule.entity_id)
     if exp.role != "expense" or acc.role != "contra_asset":
@@ -2232,7 +2275,18 @@ def depreciate(db, data, actor):
                 "schedule_duplicate",
                 "Depreciation for this date already posted in the schedule history",
             )
-        used += event.source.get("depreciation_cents", 0)
+        if event.kind == "depreciation" and disposed and event.date > disposed:
+            fail(
+                "asset_date",
+                f"Disposal on {disposed} precedes posted depreciation on {event.date}",
+            )
+        prior_cents = event.source.get("depreciation_cents", 0)
+        if type(prior_cents) is not int or prior_cents < 0:
+            fail(
+                "asset_inputs",
+                "Review the depreciation amounts in the schedule history",
+            )
+        used += prior_cents
     if used + data.amount_cents > cost - salvage:
         fail(
             "depreciation_limit", "Depreciation exceeds the remaining depreciable basis"

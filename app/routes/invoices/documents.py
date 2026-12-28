@@ -9,11 +9,13 @@ from app.database import get_db
 from app.models.invoices import Invoice
 from app.services.pdf_service import generate_invoice_pdf, render_invoice_html
 from app.services.settings_service import get_all_settings as get_settings
+from app.services.settings_service import redact_secrets
 from app.services.request_utils import content_disposition
 from app.services.terminology import terms_for
 from app.services.donor_documents import invoice_doc_kind
 
 from app.routes.invoices._router import router
+from app.routes.invoices.visibility import printable_invoice, require_sender
 
 
 class _EmailInvoiceRequest(StrictModel):
@@ -27,13 +29,15 @@ class _EmailInvoiceRequest(StrictModel):
 
 
 @router.get("/{invoice_id}/pdf")
-def invoice_pdf(invoice_id: int, db: Session = Depends(get_db)):
+def invoice_pdf(
+    invoice_id: int, db: Session = Depends(get_db), request: Request = None
+):
     """Generate the invoice PDF."""
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    company = get_settings(db)
-    pdf_bytes = generate_invoice_pdf(inv, company)
+    company = redact_secrets(get_settings(db))
+    pdf_bytes = generate_invoice_pdf(printable_invoice(inv, request), company)
     doc_kind = invoice_doc_kind(inv, terms_for(company))
     return Response(
         content=pdf_bytes,
@@ -47,17 +51,19 @@ def invoice_pdf(invoice_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{invoice_id}/print-preview")
-def invoice_print_preview(invoice_id: int, db: Session = Depends(get_db)):
+def invoice_print_preview(
+    invoice_id: int, db: Session = Depends(get_db), request: Request = None
+):
     """Render invoice as HTML page for browser print dialog (window.print())"""
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    company = get_settings(db)
+    company = redact_secrets(get_settings(db))
     from fastapi.responses import HTMLResponse
 
     # The PDF's own renderer, so the printed page and the saved PDF share
     # one set of filters and helpers, and the same logo preference.
-    html_str = render_invoice_html(inv, company)
+    html_str = render_invoice_html(printable_invoice(inv, request), company)
     # Wrap with auto-print script
     html_str = html_str.replace(
         "</body>", "<script>window.onload=function(){window.print();}</script></body>"
@@ -79,6 +85,7 @@ def email_invoice_preview(
     result short of mailing a real customer — and for four releases the
     template they were editing was not used at all.
     """
+    require_sender(request)
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -105,6 +112,7 @@ def email_invoice(
     db: Session = Depends(get_db),
 ):
     """Email invoice as PDF attachment — Feature 8"""
+    require_sender(request)
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
@@ -113,7 +121,7 @@ def email_invoice(
         from app.services.email_service import send_email, render_invoice_email_parts
         from app.models.email_log import EmailLog
 
-        pdf_bytes = generate_invoice_pdf(inv, company)
+        pdf_bytes = generate_invoice_pdf(inv, redact_secrets(company))
 
         # Build pay URL if any payment provider is enabled and the invoice
         # has a payment token

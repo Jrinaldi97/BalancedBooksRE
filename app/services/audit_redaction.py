@@ -126,33 +126,62 @@ def without_hr_rows(query, table_column):
 # Columns, on any table, whose value is a secret or a digest of one.
 REDACT_COLUMNS = frozenset(
     {
+        "password",
         "password_hash",
+        "token",
         "token_hash",
         "token_enc",
         "sealed",
         "secret",
         "api_key",
         "api_key_enc",
+        "access_url",
+        "private_key",
+        "signing_key",
+        "hosted_url",
+        "send_key",
+        "pay_url",
+        "payment_url",
+        "portal_url",
+        "tax_id",
+        "company_tax_id",
+        "ssn",
+        "ssn_last_four",
         "routing_number_enc",
         "account_number_enc",
         "webhook_secret",
         "signing_secret",
     }
 )
-_REDACT_SUFFIXES = ("_enc", "_secret", "_token", "_password")
+# Source, document and content hashes are evidence. Only suppress a hash
+# when its name identifies it as a credential (for example portal_token_hash).
+_REDACT_SUFFIXES = (
+    "_enc",
+    "_secret",
+    "_token",
+    "_password",
+    "_password_hash",
+    "_token_hash",
+    "_api_key",
+    "_private_key",
+    "_secret_key",
+    "_signing_key",
+    "_signature_key",
+    "_access_url",
+)
 
 
 def _sensitive_setting_keys() -> frozenset:
-    KEY_TOKEN = "accountants_copy_token"  # Reserved upstream integration secret.
-    from app.services.settings_service import _SENSITIVE_KEYS, ENCRYPTED_SETTINGS_KEYS
+    from app.services.settings_service import _INTERNAL_KEYS, ENCRYPTED_SETTINGS_KEYS
 
     return frozenset(
         {
-            *_SENSITIVE_KEYS,
+            *_INTERNAL_KEYS,
             *ENCRYPTED_SETTINGS_KEYS,
-            KEY_TOKEN,
             "ai_api_key",
-            "closing_date_password",
+            "company_tax_id",
+            # Older files allowed a private key in this clear-text slot.
+            "stripe_publishable_key",
         }
     )
 
@@ -171,9 +200,20 @@ _NOT_SECRETS = frozenset({"must_change_password", "ask_password_on_start"})
 
 
 def is_secret_column(name: str) -> bool:
+    if not isinstance(name, str):
+        return False
+    name = name.lower()
     if name in _NOT_SECRETS:
         return False
     return name in REDACT_COLUMNS or name.endswith(_REDACT_SUFFIXES)
+
+
+def _nested(value):
+    if isinstance(value, dict):
+        return redact_values("", value)
+    if isinstance(value, list):
+        return [_nested(item) for item in value]
+    return value
 
 
 def redact_values(table_name: str, values: dict | None) -> dict | None:
@@ -183,18 +223,25 @@ def redact_values(table_name: str, values: dict | None) -> dict | None:
     if not isinstance(values, dict):
         return values
     out: dict[str, Any] = {}
+    # Old UPDATE snapshots often contain only a value. Never guess the
+    # original setting from a possibly deleted or reused row ID.
+    setting = values.get("key")
     secret_setting = table_name == "settings" and (
-        "key" not in values or values.get("key") in sensitive_setting_keys()
+        not isinstance(setting, str)
+        or not setting
+        or setting in sensitive_setting_keys()
     )
     for k, v in values.items():
         # a secret is text; a flag (must_change_password, a true/false) says
         # something happened and stays (2.24.0 gate, W-26 / NEW-166)
-        if is_secret_column(k) and isinstance(v, str) and v != "":
-            out[k] = REDACTED
-        elif secret_setting and k == "value" and isinstance(v, str) and v != "":
+        if (
+            (is_secret_column(k) or (secret_setting and k == "value"))
+            and v not in (None, "")
+            and not isinstance(v, bool)
+        ):
             out[k] = REDACTED
         else:
-            out[k] = v
+            out[k] = _nested(v)
     return out
 
 

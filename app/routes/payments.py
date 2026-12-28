@@ -21,9 +21,9 @@ from app.services.accounting import (
     get_ar_account_id,
     get_undeposited_funds_id,
     reversing_lines,
-    void_line_memo,
 )
 from app.services.closing_date import check_closing_date
+from app.services.voids import payment_reversed
 
 router = APIRouter(prefix="/api/payments", tags=["payments"])
 
@@ -288,7 +288,7 @@ def apply_payment(payment_id: int, data: PaymentApply, db: Session = Depends(get
     )
     if not payment:
         raise HTTPException(status_code=404, detail="Payment not found")
-    if payment.is_voided:
+    if payment_reversed(db, payment):
         raise HTTPException(
             status_code=400, detail="This payment is void, so it has nothing to apply."
         )
@@ -417,7 +417,7 @@ def void_payment(payment_id: int, db: Session = Depends(get_db)):
     )
     if not payment:
         raise HTTPException(status_code=404, detail="Payment not found")
-    if payment.is_voided:
+    if payment_reversed(db, payment):
         raise HTTPException(status_code=400, detail="Payment already voided")
     check_closing_date(db, payment.date)
     # Money already taken to the bank in a deposit (or received straight
@@ -446,15 +446,7 @@ def void_payment(payment_id: int, db: Session = Depends(get_db)):
             .filter(TransactionLine.transaction_id == payment.transaction_id)
             .all()
         )
-        reverse_lines = [
-            {
-                "account_id": ol.account_id,
-                "debit": ol.credit,
-                "credit": ol.debit,
-                "description": void_line_memo(ol.description),
-            }
-            for ol in original_lines
-        ]
+        reverse_lines = reversing_lines(original_lines)
         if reverse_lines:
             customer = (
                 db.query(Customer).filter(Customer.id == payment.customer_id).first()

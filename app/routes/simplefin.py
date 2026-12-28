@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.banking import BankAccount
 from app.services import simplefin_service
+from app.services.ofx_import import ConflictingBankIdentity
 from app.services.settings_service import get_setting_raw, set_setting
 from app.services.simplefin_service import SimpleFINError
 
@@ -64,7 +65,17 @@ def status(db: Session = Depends(get_db)):
         "account_map": simplefin_service.parse_account_map(
             get_setting_raw(db, "simplefin_account_map") or "{}"
         ),
-        "accounts": cache if isinstance(cache, list) else [],
+        # Old caches predate label masking. Refresh their display on read
+        # without writing or changing any bridge-to-bank account mappings.
+        "accounts": (
+            [
+                simplefin_service.display_account(account)
+                for account in cache
+                if isinstance(account, dict)
+            ]
+            if isinstance(cache, list)
+            else []
+        ),
     }
 
 
@@ -143,7 +154,11 @@ def sync(payload: Optional[SyncRequest] = None, db: Session = Depends(get_db)):
     except SimpleFINError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
-    result = simplefin_service.sync_accounts(db, data, account_map)
+    try:
+        result = simplefin_service.sync_accounts(db, data, account_map)
+    except ConflictingBankIdentity as problem:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=problem.user_text) from None
     result["since"] = start.isoformat()
     set_setting(
         db,

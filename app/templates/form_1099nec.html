@@ -18,7 +18,7 @@
 </style>
 </head>
 <body>
-    <div class="form-title">Form 1099-NEC</div>
+    <div class="form-title">Form 1099-NEC worksheet</div>
     <div class="form-sub">Nonemployee Compensation &bull; Tax Year {{ year }}</div>
 
     <div class="columns">
@@ -54,15 +54,24 @@
     </div>
 
     <div class="amount-box">
-        <div class="box-label">Box 1 &mdash; Nonemployee Compensation</div>
-        <div class="box-value">{{ rec.total_paid | currency }}</div>
+        <div class="box-label">Box {{ "1a" if year >= 2026 else "1" }} &mdash; Nonemployee Compensation</div>
+        <div class="box-value">{{ rec.total_paid | currency(review.currency if review.currency != "USD" else "") }}</div>
     </div>
 
     <div class="footer">
-        Reporting status:
-        {% if rec.reportable %}REPORTABLE (meets $600 threshold)
-        {% else %}below $600 threshold &mdash; informational only{% endif %}
-        &bull; W-9 on file: {{ 'Yes' if rec.w9_on_file else 'No' }}
+        {% if rec.threshold is none %}
+            Check the applicable threshold and USD conversion. No automatic comparison is available.
+        {% else %}
+            {% if rec.threshold_records > 1 %}
+                {{ rec.threshold_records }} vendor records share a tax ID and total {{ rec.combined_paid | currency }}.
+                This worksheet shows only the selected record.
+            {% endif %}
+            {% if rec.total_paid <= 0 %}No positive payment for this record.
+            {% elif rec.reportable %}Meets the {{ rec.threshold | currency }} general NEC threshold.
+            {% else %}Below the {{ rec.threshold | currency }} general NEC threshold.{% endif %}
+        {% endif %}
+        &bull; W-9 on file {{ 'Yes' if rec.w9_on_file else 'No' }}
+        <p>{{ review.scope }}</p>
     </div>
 </body>
 </html>

@@ -9,7 +9,7 @@
 
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -69,6 +69,7 @@ def walk_in_customer(db: Session) -> Customer:
 
 @router.get("", response_model=list[InvoiceResponse])
 def list_sales_receipts(
+    request: Request,
     customer_id: int = None,
     skip: int = 0,
     limit: int = 500,
@@ -78,12 +79,19 @@ def list_sales_receipts(
     list filtered to them, so an API client (or agent) can enumerate
     receipts without knowing the flag. Found missing by the BYO-AI seed."""
     return list_invoices(
-        customer_id=customer_id, is_sales_receipt=True, skip=skip, limit=limit, db=db
+        request=request,
+        customer_id=customer_id,
+        is_sales_receipt=True,
+        skip=skip,
+        limit=limit,
+        db=db,
     )
 
 
 @router.post("", response_model=SalesReceiptResponse, status_code=201)
-def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)):
+def create_sales_receipt(
+    data: SalesReceiptCreate, request: Request, db: Session = Depends(get_db)
+):
     # Validate up front so nothing is written on inputs the payment step
     # would reject after the invoice already exists: a $0 payment is
     # refused by the payments route, and a bad deposit account would only
@@ -174,4 +182,6 @@ def create_sales_receipt(data: SalesReceiptCreate, db: Session = Depends(get_db)
             pass
         raise
 
-    return SalesReceiptResponse(invoice=get_invoice(inv_resp.id, db), payment=pay_resp)
+    return SalesReceiptResponse(
+        invoice=get_invoice(inv_resp.id, request, db), payment=pay_resp
+    )

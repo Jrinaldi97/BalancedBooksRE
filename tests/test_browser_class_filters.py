@@ -144,9 +144,7 @@ def test_the_ledger_shows_the_class_column_and_its_pickers_filter_it(
         # a reload reproduces the filtered ledger, pickers set
         page.reload()
         page.wait_for_function("window.App && document.readyState === 'complete'")
-        page.evaluate(
-            "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-        )
+        page.evaluate("() => document.getElementById('splash-dismiss').click()")
         page.wait_for_selector("#report-content table")
         settle(page, handled)
         assert page.evaluate("() => document.getElementById('gl-class').value") == str(
@@ -251,9 +249,7 @@ def test_the_register_filters_by_dates_and_class(browser, company, books, classe
         # a reload reproduces the filtered register; Clear empties it
         page.reload()
         page.wait_for_function("window.App && document.readyState === 'complete'")
-        page.evaluate(
-            "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-        )
+        page.evaluate("() => document.getElementById('splash-dismiss').click()")
         page.wait_for_selector("#reg-filter-note")
         assert page.evaluate("() => document.getElementById('reg-class').value") == str(
             site["id"]
@@ -309,7 +305,7 @@ def test_chart_rows_open_the_register_and_the_filter_box_keeps_the_grouping(
         note = page.locator("#accounts-filter-note")
         assert note.get_attribute("role") == "status"
         assert note.inner_text() == "1 account matches"
-        page.keyboard.press("Control+A")
+        page.keyboard.press("ControlOrMeta+A")  # select all, the host's own key
         page.keyboard.type("checking")
         page.wait_for_function(
             "() => [...document.querySelectorAll('#page-content tbody tr')].filter(r => r.offsetParent !== null).some(r => /Assets/.test(r.textContent))"
@@ -391,9 +387,7 @@ def _open_form(page, handled, call, ready):
 
 
 def _hide_splash(page):
-    page.evaluate(
-        "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-    )
+    page.evaluate("() => document.getElementById('splash-dismiss').click()")
 
 
 def test_the_line_class_cell_is_on_the_bill_journal_and_invoice_forms(

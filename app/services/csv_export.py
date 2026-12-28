@@ -380,13 +380,8 @@ def export_bills(db: Session, date_from=None, date_to=None) -> str:
 
 
 def export_deposits(db: Session, date_from=None, date_to=None) -> str:
-    from app.models.transactions import Transaction
+    from app.services.undeposited_funds import live_deposits
 
-    q = db.query(Transaction).filter(Transaction.source_type == "deposit")
-    if date_from:
-        q = q.filter(Transaction.date >= date_from)
-    if date_to:
-        q = q.filter(Transaction.date <= date_to)
     output = io.StringIO()
     writer = _SafeWriter(output)
     writer.writerow(
@@ -402,7 +397,7 @@ def export_deposits(db: Session, date_from=None, date_to=None) -> str:
             "Amount",
         ]
     )
-    for t in q.order_by(Transaction.date, Transaction.id).all():
+    for t in live_deposits(db, date_from, date_to):
         bank = next((ln for ln in t.lines if ln.debit and ln.debit > 0), None)
         bank_name = bank.account.name if bank and bank.account else ""
         for i, ln in enumerate(

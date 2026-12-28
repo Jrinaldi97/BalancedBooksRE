@@ -251,6 +251,62 @@ def test_check_report_rerun_skips_duplicates(db_session, seed_accounts):
     assert second["duplicates_skipped"] == 4
 
 
+def test_same_day_checks_keep_bank_amount_and_multiplicity(db_session, seed_accounts):
+    from app.models.transactions import Transaction, TransactionLine
+    from app.services.qb_report_import import import_check_report
+
+    header = ",Type,Date,Num,Name,Memo,Account,Original Amount,Paid Amount\n"
+
+    def payment(bank, amount):
+        return (
+            f",Check,09/03/26,,Water Utility,Meter,{bank},-{amount},\n"
+            f",,,,,,Utilities,{amount},-{amount}\n"
+            "TOTAL,,,,,,,,\n"
+        )
+
+    one = payment("Checking", "45.00")
+    full = header + payment("Checking", "30.10") + payment("Savings", "45.00") + one * 2
+    assert import_check_report(db_session, header + one)["checks"] == 1
+    result = import_check_report(db_session, full)
+    assert (result["checks"], result["duplicates_skipped"], result["errors"]) == (
+        3,
+        1,
+        [],
+    )
+    assert import_check_report(db_session, full)["duplicates_skipped"] == 4
+    for code, expected in [("1000", ["30.10", "45.00", "45.00"]), ("1010", ["45.00"])]:
+        amounts = (
+            db_session.query(TransactionLine.credit)
+            .join(Transaction, Transaction.id == TransactionLine.transaction_id)
+            .filter(
+                Transaction.source_type == "check",
+                TransactionLine.account_id == seed_accounts[code].id,
+            )
+        )
+        assert sorted(row.credit for row in amounts) == list(map(Decimal, expected))
+
+
+def test_equal_deposits_are_counted_once_per_report_block(db_session, seed_accounts):
+    from app.services.qb_report_import import import_deposit_report
+
+    header = ",Type,Date,Num,Name,Memo,Account,Amount\n"
+    deposit = (
+        ",Deposit,09/03/26,,,,Checking,45.00\n"
+        ",,,,,,Service Income,-45.00\n"
+        "TOTAL,,,,,,,\n"
+    )
+    assert import_deposit_report(db_session, header + deposit * 2)["deposits"] == 2
+    full = header + deposit * 3
+    result = import_deposit_report(db_session, full)
+    assert (result["deposits"], result["duplicates_skipped"], result["errors"]) == (
+        1,
+        2,
+        [],
+    )
+    again = import_deposit_report(db_session, full)
+    assert (again["deposits"], again["duplicates_skipped"]) == (0, 3)
+
+
 def test_check_report_unknown_account_errors_that_block_only(db_session, seed_accounts):
     from app.services.qb_report_import import import_check_report
 

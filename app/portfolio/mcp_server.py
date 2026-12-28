@@ -9,6 +9,8 @@ launch this same stdio process for ChatGPT web/mobile.
 import os
 from pathlib import Path
 from urllib.parse import urlparse
+from typing import Literal
+from app.portfolio.workflows import Workflow
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -56,6 +58,11 @@ WRITE = ToolAnnotations(
 )
 
 
+# Set only by the native desktop entry point. Standalone HTTP adapters
+# continue to connect to their configured loopback application directly.
+native_preflight = None
+
+
 def configuration():
     base = os.environ.get("BALANCEDBOOKS_URL", "http://127.0.0.1:3001").rstrip("/")
     parsed = urlparse(base)
@@ -72,7 +79,7 @@ def configuration():
     if not tokenfile:
         raise ValueError("Set BALANCEDBOOKS_TOKEN_FILE to a private API token file")
     path = Path(tokenfile).expanduser()
-    if path.stat().st_mode & 0o077:
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
         raise ValueError("API token file permissions must be owner-only (0600)")
     token = path.read_text().strip()
     if not token or "\n" in token or "\r" in token:
@@ -119,6 +126,26 @@ async def request(method, path, params=None, body=None):
             payload = json.dumps(body).encode()
         response_status = None
         try:
+            if native_preflight is not None:
+                try:
+                    native_preflight(connection)
+                except (
+                    RuntimeError,
+                    ValueError,
+                    OSError,
+                    http.client.HTTPException,
+                ) as exc:
+                    raise ToolError(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "code": "native_connection_unavailable",
+                                "execution_state": "not_sent",
+                                "recovery": "Reconnect BBRE, verify the selected company and build with context, then retry with the same key.",
+                                "transport_error_type": type(exc).__name__,
+                            }
+                        )
+                    ) from exc
             connection.request(method, target, body=payload, headers=headers)
             response = connection.getresponse()
             response_status = response.status
@@ -171,23 +198,18 @@ async def request(method, path, params=None, body=None):
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
             mutation = method.upper() not in ("GET", "HEAD")
             key = body.get("key") if isinstance(body, dict) else None
-            recovery = (
-                "Retrieve request_result using the same key. If absent, the request may still be running; retry only the identical key and body. Never recover with a new key."
-                if key and path == "/commands"
-                else (
-                    "Retry the identical proposal ID and digest after checking connectivity."
-                    if mutation and path.endswith("/commit")
-                    else (
-                        "Retrieve operation_status for the same key; if accepted or running, resume that key. Never submit a new key to recover an uncertain outcome."
-                        if mutation and path.startswith("/operations")
-                        else (
-                            "A preview may have been saved; retrying the same preview body does not post accounting."
-                            if mutation and path == "/proposals"
-                            else "Retry this read after checking the local application."
-                        )
-                    )
-                )
-            )
+            if key and path == "/commands":
+                recovery = "Retrieve request_result using the same key. If absent, the request may still be running. Retry only the identical key and body. Never recover with a new key."
+            elif mutation and path.endswith("/commit"):
+                recovery = "Retry the identical proposal ID and digest after checking connectivity."
+            elif mutation and path.startswith("/operations"):
+                recovery = "Retrieve operation_status for the same key. If accepted or running, resume that key. Never submit a new key to recover an uncertain outcome."
+            elif mutation and path == "/proposals":
+                recovery = "A preview may have been saved. Retrying the same preview body does not post accounting."
+            elif mutation and path in ("/statement-pack/export", "/review-workbook"):
+                recovery = "The export may already exist. Check the local BBRE Exports folder before saving again. A retry can create another file."
+            else:
+                recovery = "Retry this read after checking the local application."
             raise ToolError(
                 json.dumps(
                     {
@@ -218,15 +240,18 @@ async def context(projection: str = "full") -> dict:
 
 @mcp.tool(annotations=READ)
 async def command_schemas(
-    operations: list[str] | None = None, names_only: bool = False
+    operations: list[str] | None = None,
+    names_only: bool = False,
+    workflow: Workflow | None = None,
 ) -> dict:
-    """Discover operation names using names_only, or fetch exact inputs for up to 20 operations."""
+    """Find related read tools and commands with workflow and names_only=True. Fetch inputs by workflow or for up to 20 explicit operations. Discovery does not grant permissions."""
     return await request(
         "GET",
         "/commands",
         params={
             **({"operations": ",".join(operations)} if operations is not None else {}),
             **({"names_only": True} if names_only else {}),
+            **({"workflow": workflow} if workflow is not None else {}),
         }
         or None,
     )
@@ -295,7 +320,7 @@ async def overview(
     property_id: int | None = None,
     bank_id: int | None = None,
 ) -> dict:
-    """Bank-based management overview with optional entity, property and bank filters."""
+    """Bank-based management overview. With bank_id, reconcile selected allocations to bank_scope.before_bank_filter by settlement source. Shared and unlinked allocations are excluded from individual bank figures."""
     return await request(
         "GET", "/overview", params={k: v for k, v in locals().items() if v is not None}
     )
@@ -311,12 +336,7 @@ async def statements(
     group_id: int | None = None,
 ) -> dict:
     """Four articulated statements, checks, limitations and source event IDs."""
-    params = {"start": start, "end": end, "basis": basis, "entity_id": entity_ids or []}
-    if property_id is not None:
-        params["property_id"] = property_id
-    if group_id is not None:
-        params["group_id"] = group_id
-    return await request("GET", "/statements", params=params)
+    return await request("GET", "/statements", params=_report_params(locals()))
 
 
 @mcp.tool(annotations=READ)
@@ -542,9 +562,9 @@ async def books_check(
     after_id: int = 0,
     limit: int = 50,
     expected_book_digest: str | None = None,
-    check: str = "journals",
+    check: Literal["journals", "bank_statements", "card_statements"] = "journals",
 ) -> dict:
-    """Check journals for balance and entity/line scope, or bank_statements for closing differences. Page exceptions with next_after_id and book_digest."""
+    """Check journal balance and scope, bank statement closings or recorded card intervals against issuer activity and both bases. Page exceptions with next_after_id and book_digest."""
     return await request(
         "GET",
         "/books-check",
@@ -734,7 +754,12 @@ async def identity_mappings(
     )
 
 
-@mcp.tool()
+EXPORT = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+)
+
+
+@mcp.tool(annotations=EXPORT)
 async def export_review_workbook(
     codes: list[str] | None = None,
     status: str = "open",
@@ -860,8 +885,9 @@ async def bank_accounts(
     after_id: int = 0,
     limit: int = 100,
     expected_book_digest: str | None = None,
+    as_of: str | None = None,
 ) -> dict:
-    """Page bank balances, card liabilities, last reconciliation or coverage dates and counts of directly linked open flags by holder."""
+    """Page bank cash, card liabilities and the latest statement IDs by holder through an optional inclusive as_of date. Flag counts use currently open linked observations."""
     return await request(
         "GET",
         "/bank-accounts",
@@ -885,6 +911,162 @@ async def payee_summary(
         "GET",
         "/payee-summary",
         params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def property_summary(
+    start: str,
+    end: str,
+    basis: Literal["accrual", "modified_cash_bank_posting"] = "accrual",
+    entity_id: int | None = None,
+    property_id: int | None = None,
+    view: Literal["properties", "property_entity"] = "properties",
+    unassigned_only: bool = False,
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Group earnings, management allocations, bank ledger changes and deposit and last-month rent liabilities by property or property and entity. Bank ledger changes include internal property reallocations. A null property includes general activity. Not a tenant rent roll. Continue with next_offset and book_digest."""
+    return await request(
+        "GET",
+        "/property-summary",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def check_register(
+    start: str,
+    end: str,
+    entity_id: int | None = None,
+    account_id: int | None = None,
+    check_number: str | None = None,
+    missing_reference: bool = False,
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Trace bank observations explicitly coded as checks to payees, document links and active statements. Supply the exact reference as text, including leading zeros, or use missing_reference. Links do not prove image contents. Pass the book digest to continue."""
+    return await request(
+        "GET",
+        "/check-register",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def payee_payment_review(
+    year: int,
+    entity_id: int | None = None,
+    payee_id: int | None = None,
+    account_id: int | None = None,
+    threshold_cents: int | None = None,
+    view: Literal["summary", "transactions"] = "summary",
+    bucket: Literal["direct", "card", "transfer", "incoming", "review"] | None = None,
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+    status: Literal["confirmed", "linked_transfer", "unresolved"] | None = None,
+) -> dict:
+    """Review a calendar year's payee activity by holder or transaction. Separate direct payments, cards, transfers, incoming and unresolved items. A screening threshold is optional. This does not decide tax treatment."""
+    return await request(
+        "GET",
+        "/payee-payment-review",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def shortage_register(
+    through: str,
+    entity_id: int | None = None,
+    account_id: int | None = None,
+    fund_id: int | None = None,
+    scope: Literal["bank", "fund", "unknown"] | None = None,
+    view: Literal["groups", "alerts"] = "groups",
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Group currently open actual_shortage reviews by bank/fund through a date, or page individual alerts with dated balances. Never sum overlapping shortages. Use shortage_assessment for evidence."""
+    return await request(
+        "GET",
+        "/shortage-register",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+def _report_params(arguments):
+    params = {k: v for k, v in arguments.items() if v is not None}
+    if "entity_ids" in params:
+        if not params["entity_ids"]:
+            raise ValueError("Select at least one entity or omit the entity filter")
+        params["entity_id"] = params.pop("entity_ids")
+    return params
+
+
+@mcp.tool(annotations=READ)
+async def statement_pack(
+    start: str,
+    end: str,
+    basis: Literal["accrual", "modified_cash_bank_posting"] = "accrual",
+    entity_ids: list[int] | None = None,
+    property_id: int | None = None,
+    group_id: int | None = None,
+    compare_start: str | None = None,
+    compare_end: str | None = None,
+    section: Literal[
+        "summary",
+        "balance_sheet",
+        "income_statement",
+        "noncash",
+        "mixed_financing",
+        "basis_adjustments",
+        "group_adjustments",
+        "limitations",
+    ] = "summary",
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Read compact statements and checks, optionally comparing two inclusive date ranges on one basis. Page a section with next_offset and book_digest. Group scope must be used alone."""
+    return await request("GET", "/statement-pack", params=_report_params(locals()))
+
+
+@mcp.tool(annotations=READ)
+async def statement_activity(
+    account_id: int,
+    start: str,
+    end: str,
+    basis: Literal["accrual", "modified_cash_bank_posting"] = "accrual",
+    entity_ids: list[int] | None = None,
+    property_id: int | None = None,
+    group_id: int | None = None,
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Trace a statement account to posted and virtual lines using the same dates, basis and perimeter. Profit and loss starts at zero. Pass the previous book_digest when paging."""
+    return await request("GET", "/statement-activity", params=_report_params(locals()))
+
+
+@mcp.tool(annotations=EXPORT)
+async def export_statement_pack(
+    start: str,
+    end: str,
+    file_format: Literal["pdf", "csv"],
+    basis: Literal["accrual", "modified_cash_bank_posting"] = "accrual",
+    entity_ids: list[int] | None = None,
+    property_id: int | None = None,
+    group_id: int | None = None,
+    compare_start: str | None = None,
+    compare_end: str | None = None,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Create a private local PDF with statement lines or detailed CSV in BBRE Exports. Supply the reviewed statement_pack book_digest. Returns a new file path and SHA-256. No ledger changes."""
+    return await request(
+        "POST", "/statement-pack/export", params=_report_params(locals())
     )
 
 

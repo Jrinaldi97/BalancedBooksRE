@@ -141,6 +141,7 @@ from app.config import (
     SESSION_IDLE_TIMEOUT_SECONDS,
 )
 from app.database import SessionLocal, Base, engine
+from app.services.access_log import masked as _masked_target
 from app.services.audit import register_audit_hooks
 from app.services.request_context import acting_username as _acting_username
 from app.services.request_context import (
@@ -543,14 +544,15 @@ app.add_exception_handler(MissingControlAccount, _missing_control_account_handle
 # PostgreSQL enforces column widths and types that SQLite does not: a
 # 301-character split memo, a number out of range. That is a problem with
 # the data, not a server fault, and nothing was written (the request's
-# session rolls back). Answer 422 with a fixed sentence; the driver's text
-# carries the statement and its parameters, so it goes to the log only.
+# session rolls back). Driver messages and tracebacks can include statement
+# parameters, so log just the method, route and error class.
 async def _data_error_handler(request: Request, exc: Exception):
+    route = getattr(request.scope.get("route"), "path", None)
     logging.getLogger(__name__).warning(
-        "database refused a value: %s %s",
+        "database refused a value: %s %s (%s)",
         request.method,
-        request.url.path,
-        exc_info=exc,
+        route or _masked_target(request.url.path),
+        type(exc).__name__,
     )
     return JSONResponse(
         status_code=422,
@@ -565,13 +567,10 @@ app.add_exception_handler(DataError, _data_error_handler)
 
 
 # ---- Validation errors (422), in sentences ----
-# FastAPI's own body, unchanged, with a plain "message" added to each entry
-# ("Name is required.") for the page to show instead of validator text
-# ("name: String should have at least 1 character" — explore 2.17.3, L5).
+# Keep field locations, constraints and messages for callers. Pydantic's
+# input can be the entire request body, including unrecognized credentials.
 def _json_safe(value):
-    """A 422 echoes what was sent, and JSON has no NaN or Infinity: a body
-    carrying one (Python's JSON reader accepts them) turned the refusal
-    into a 500. Name them as text instead."""
+    """Keep validation diagnostics JSON-safe even for non-finite numbers."""
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
@@ -581,12 +580,44 @@ def _json_safe(value):
     return value
 
 
+def _validation_diagnostic(error):
+    """Drop raw inputs and validator exceptions before any JSON encoding."""
+    diagnostic = {k: error[k] for k in ("type", "loc", "msg") if k in error}
+    context = error.get("ctx") or {}
+    bounds = {
+        k: context[k]
+        for k in (
+            "ge",
+            "gt",
+            "le",
+            "lt",
+            "min_length",
+            "max_length",
+            "max_digits",
+            "decimal_places",
+            "expected",
+            "multiple_of",
+        )
+        if k in context
+    }
+    if bounds:
+        diagnostic["ctx"] = bounds
+    # Pydantic embeds the supplied discriminator value in this message.
+    if diagnostic.get("type") == "union_tag_invalid":
+        diagnostic["msg"] = "Select a supported record type."
+    elif diagnostic.get("type") == "finite_number":
+        diagnostic["msg"] = "Enter a finite number. NaN and Infinity are invalid."
+    return diagnostic
+
+
 async def _request_validation_handler(request: Request, exc: RequestValidationError):
     from app.services.validation_messages import with_messages
 
     terms = _company_terms()
     wording = terms.text if terms.is_nonprofit else None
-    errors = _json_safe(jsonable_encoder(exc.errors()))
+    errors = _json_safe(
+        jsonable_encoder([_validation_diagnostic(e) for e in exc.errors()])
+    )
     return JSONResponse(
         status_code=422,
         content={"detail": with_messages(errors, wording)},
@@ -692,6 +723,8 @@ async def security_headers(request: Request, call_next):
             response.headers["Content-Disposition"] = "inline" + disposition[10:]
     _set_if_unset(response.headers, "X-Content-Type-Options", "nosniff")
     _set_if_unset(response.headers, "X-Frame-Options", "DENY")
+    if request.url.path.startswith(("/pay/", "/portal/", "/print/")):
+        _set_if_unset(response.headers, "Referrer-Policy", "no-referrer")
     _set_if_unset(
         response.headers, "Referrer-Policy", "strict-origin-when-cross-origin"
     )
@@ -1198,7 +1231,10 @@ async def favicon():
 async def health_check():
     """Liveness probe. Always on, no auth. Used by load balancers,
     k8s probes, and uptime monitors."""
-    return {"status": "ok", "version": app.version}
+    result = {"status": "ok", "version": app.version}
+    if getattr(app.state, "native_listener", None):
+        result["native_listener"] = app.state.native_listener
+    return result
 
 
 @app.get("/")

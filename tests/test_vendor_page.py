@@ -175,9 +175,7 @@ OPEN = "() => !document.getElementById('modal-overlay').classList.contains('hidd
 def _start(browser, company):
     page, handled = _open(browser, company)
     # the start-up splash sits over the page until it's dismissed
-    page.evaluate(
-        "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-    )
+    page.evaluate("() => document.getElementById('splash-dismiss').click()")
     return page, handled
 
 

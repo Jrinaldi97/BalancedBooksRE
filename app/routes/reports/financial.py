@@ -342,9 +342,22 @@ def account_transactions(
             if job is None:
                 raise HTTPException(status_code=404, detail="Job not found")
             job_name = job.name
-    out = account_register(
-        db, acct, start_date, end_date, class_id=class_id, job_id=job_id
+    # P&L rows measure this period. A bank or balance sheet still carries in its opening.
+    from_zero = acct.account_type in (
+        AccountType.INCOME,
+        AccountType.EXPENSE,
+        AccountType.COGS,
     )
+    out = account_register(
+        db,
+        acct,
+        start_date,
+        end_date,
+        class_id=class_id,
+        job_id=job_id,
+        from_zero=from_zero,
+    )
+    out["from_zero"] = from_zero
     out["start_date"] = start_date.isoformat()
     out["end_date"] = end_date.isoformat()
     out["class_id"] = cls.id if cls else None

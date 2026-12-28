@@ -29,6 +29,7 @@ from app.services.fixed_assets import (
     import_assets_csv,
     next_asset_number,
     post_acquisition,
+    reconcile_assets,
     run_depreciation,
 )
 from app.services.bank_register import money_text
@@ -310,7 +311,7 @@ def depreciation_run(data: DepreciationRunRequest, db: Session = Depends(get_db)
 
 @router.post("/{asset_id}/dispose")
 def dispose(asset_id: int, data: DisposalRequest, db: Session = Depends(get_db)):
-    asset = db.get(FixedAsset, asset_id)
+    asset = db.get(FixedAsset, asset_id, with_for_update=True)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
     return dispose_asset(
@@ -330,25 +331,5 @@ async def import_csv(file: UploadFile = File(...), db: Session = Depends(get_db)
 
 @router.get("/reports/reconciliation")
 def reconciliation(db: Session = Depends(get_db)):
-    """Fixed Asset Reconciliation: register totals per type (cost,
-    accumulated, book value) — compare against the mapped GL accounts."""
-    rows = []
-    for t in db.query(FixedAssetType).order_by(FixedAssetType.name).all():
-        assets = [a for a in t.assets if a.status == FixedAssetStatus.REGISTERED]
-        cost = sum(Decimal(str(a.purchase_price)) for a in assets)
-        accum = sum(Decimal(str(a.accumulated_depreciation or 0)) for a in assets)
-        rows.append(
-            {
-                "asset_type": t.name,
-                "asset_count": len(assets),
-                "cost": float(cost),
-                "accumulated_depreciation": float(accum),
-                "book_value": float(cost - accum),
-            }
-        )
-    return {
-        "types": rows,
-        "total_cost": sum(r["cost"] for r in rows),
-        "total_accumulated": sum(r["accumulated_depreciation"] for r in rows),
-        "total_book_value": sum(r["book_value"] for r in rows),
-    }
+    """Compare active register totals with balances in mapped ledger accounts."""
+    return reconcile_assets(db)

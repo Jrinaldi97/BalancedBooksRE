@@ -485,3 +485,28 @@ def test_existing_identity_can_be_read_while_another_connection_writes(
         writer.execute(text("BEGIN IMMEDIATE"))
         assert ensure_company_identity() == ident
     engine.dispose()
+
+
+@pytest.mark.parametrize("from_environment", [False, True])
+def test_literal_percent_in_company_path_survives_migration(
+    tmp_path, monkeypatch, from_environment
+):
+    from alembic import command
+    from alembic.config import Config
+    import sqlite3
+
+    company = tmp_path / "100% owned" / "example.db"
+    company.parent.mkdir()
+    url = "sqlite:///" + str(company)
+    cfg = Config("alembic.ini")
+    if from_environment:
+        monkeypatch.setenv("DATABASE_URL", url)
+    else:
+        cfg.attributes["database_url"] = url
+    command.upgrade(cfg, "head")
+    assert company.exists()
+    db = sqlite3.connect(company.as_uri() + "?mode=ro", uri=True)
+    try:
+        assert db.execute("select version_num from alembic_version").fetchone()[0]
+    finally:
+        db.close()

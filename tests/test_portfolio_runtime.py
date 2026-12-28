@@ -546,3 +546,34 @@ def test_mcp_request_recovery_uses_query_not_path(monkeypatch):
     monkeypatch.setattr(mcp_server, "request", request)
     asyncio.run(mcp_server.request_result("a/../b"))
     assert captured == [("GET", "/requests", {"key": "a/../b", "projection": "full"})]
+
+
+@pytest.mark.parametrize("path", ["/statement-pack/export", "/review-workbook"])
+def test_file_export_timeout_warns_against_repeated_save(monkeypatch, path):
+    attempts = []
+
+    class LostResponse:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, target, **kwargs):
+            attempts.append((method, target))
+
+        def getresponse(self):
+            raise TimeoutError()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        mcp_server,
+        "configuration",
+        lambda: ("http://127.0.0.1:3001", "synthetic-token"),
+    )
+    monkeypatch.setattr(http.client, "HTTPConnection", LostResponse)
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(mcp_server.request("POST", path))
+    error = json.loads(str(caught.value))
+    assert error["code"] == "unknown_outcome"
+    assert "Exports folder" in error["recovery"] and "another file" in error["recovery"]
+    assert attempts == [("POST", "/api/portfolio" + path)]

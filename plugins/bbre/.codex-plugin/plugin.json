@@ -1,7 +1,7 @@
 {
   "name": "bbre",
-  "version": "2.33.0",
-  "description": "Track payees, review open flags, reconcile accounts and prepare evidence-backed changes in the local BalancedBooksRE app on Mac.",
+  "version": "2.34.0",
+  "description": "Compare financial statements, trace fund shortages, review payee payments and reconcile local BalancedBooksRE accounts on Mac.",
   "author": {
     "name": "BalancedBooksRE"
   },
@@ -13,7 +13,7 @@
   "interface": {
     "displayName": "BBRE",
     "shortDescription": "BalancedBooksRE accounting",
-    "longDescription": "Track payees, review open flags, reconcile accounts and prepare evidence-backed changes in the local BalancedBooksRE app on Mac.",
+    "longDescription": "Compare financial statements, trace fund shortages, review payee payments and reconcile local BalancedBooksRE accounts on Mac.",
     "developerName": "BalancedBooksRE",
     "category": "Productivity",
     "defaultPrompt": [

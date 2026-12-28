@@ -17,6 +17,10 @@ def books_check(db, entity_id, after_id, limit, expected, check="journals"):
         get(db, m.Entity, entity_id)
     if check == "bank_statements":
         return statement_check(db, entity_id, after_id, limit, stamp)
+    if check == "card_statements":
+        return card_check(db, entity_id, after_id, limit, stamp)
+    if check != "journals":
+        fail("books_check", "Select journals, bank_statements or card_statements")
     journal = m.JournalScope
     line = TransactionLine
     account = m.AccountScope
@@ -159,3 +163,50 @@ def statement_check(db, entity_id, after_id, limit, stamp):
         ),
         "scope": "Ending balances of active bank statements against dated physical journal cash. Coverage, source authenticity and within-period matches require separate review.",
     }
+
+
+def card_check(db, entity_id, after_id, limit, stamp):
+    """Reuse the issuer evidence rules. Never count a superseded interval twice."""
+    from sqlalchemy import select
+    from app.portfolio.card_workflows import _coverage_valid
+
+    card, period = m.CardIdentity, m.CardCoverage
+    active = (
+        db.query(period, card)
+        .join(card, card.id == period.card_id)
+        .filter(
+            ~period.id.in_(
+                select(period.supersedes_id).where(period.supersedes_id.is_not(None))
+            )
+        )
+    )
+    if entity_id is not None:
+        active = active.filter(card.entity_id == entity_id)
+    issues = []
+    checked = 0
+    for row, identity in active.order_by(period.id):
+        checked += 1
+        if not _coverage_valid(db, identity, row):
+            issues.append(
+                dict(
+                    coverage_id=row.id,
+                    card_id=row.card_id,
+                    account_id=identity.account_id,
+                    document_id=row.document_id,
+                    start=row.start.isoformat(),
+                    end=row.end.isoformat(),
+                    reason="Recorded card interval disagrees with activity or the ledger. Inspect card_state.",
+                )
+            )
+    remaining = [r for r in issues if r["coverage_id"] > after_id]
+    return dict(
+        book_digest=stamp,
+        entity_id=entity_id,
+        statements_checked=checked,
+        exception_count=len(issues),
+        exceptions=remaining[:limit],
+        next_after_id=(
+            remaining[limit - 1]["coverage_id"] if len(remaining) > limit else None
+        ),
+        scope="Active recorded card intervals. Checks observation inventory, liability roll-forward and both ledger bases. Missing periods and document authenticity require separate review.",
+    )

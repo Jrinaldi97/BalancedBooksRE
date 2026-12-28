@@ -13,6 +13,8 @@ the desktop app's PDF window. Same sweep, same thresholds.
 Skipped, as one module, where playwright or its Chromium is not installed.
 """
 
+import re
+
 import pytest
 
 pytest.importorskip("playwright.sync_api")
@@ -23,9 +25,11 @@ from tests.test_theme_contrast import (  # noqa: E402,F401  (the fixtures)
     SERVED,
     _open,
     _theme,
+    _toggle_to,
     _visit,
     below_threshold,
     browser_fixture,
+    legacy_page,
     company_fixture,
     settle,
     sweep_of,
@@ -381,7 +385,7 @@ def test_a_nonprofits_pages_and_dialogs_meet_aa_in_both_themes(
         for route in NONPROFIT_PAGES:
             _visit(page, handled, route)
             for theme in ("dark", "light"):
-                _theme(page, theme)
+                _toggle_to(page, handled, theme)
                 swept[(theme, route)] = page.evaluate(PAGE_SWEEP)
         dialogs, unopened = _dialogs(page, handled, nonprofit, NONPROFIT_DIALOGS)
     finally:
@@ -390,6 +394,11 @@ def test_a_nonprofits_pages_and_dialogs_meet_aa_in_both_themes(
     assert len(dialogs) == 2 * len(NONPROFIT_DIALOGS)
     texts = {it["text"] for items in swept.values() for it in items}
     assert {"+ New Donor", "+ In-Kind Gift", "IK-0001"} <= texts
+    # The aging bucket changes with the date. Its figure must be visible
+    # in both themes after the dashboard redraws.
+    for theme in ("dark", "light"):
+        labels = {item["text"] for item in swept[(theme, "#/")]}
+        assert any(re.fullmatch(r"\$\d+(\.\d)?k", label) for label in labels)
     assert below_threshold({**swept, **dialogs}) == []
 
 
@@ -478,7 +487,7 @@ def test_the_pdf_window_meets_aa_in_both_colour_schemes(browser):
         src="about:blank",
         open_label="Open in Preview",
     )
-    page = browser.new_page(viewport={"width": 1100, "height": 700})
+    page = legacy_page(browser, viewport={"width": 1100, "height": 700})
     swept = {}
     try:
         page.set_content(html)

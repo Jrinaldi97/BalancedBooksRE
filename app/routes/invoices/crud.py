@@ -1,7 +1,7 @@
 from decimal import Decimal
 from types import SimpleNamespace
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +18,7 @@ from app.services.numbering import next_invoice_number
 from app.services.closing_date import check_closing_date
 
 from app.routes.invoices._router import router
+from app.routes.invoices.visibility import can_share_link, invoice_response
 from app.services.contact_balances import home_amount
 from app.routes.invoices.helpers import (
     confirm_credit_limit,
@@ -43,6 +44,7 @@ from app.services.audit import audited_bulk_delete
 
 @router.get("", response_model=list[InvoiceResponse])
 def list_invoices(
+    request: Request,
     status: str = None,
     customer_id: int = None,
     is_sales_receipt: bool = None,
@@ -84,24 +86,16 @@ def list_invoices(
         .limit(limit)
         .all()
     )
-    results = []
-    for inv in invoices:
-        resp = InvoiceResponse.model_validate(inv)
-        if inv.customer:
-            resp.customer_name = inv.customer.name
-        results.append(resp)
-    return results
+    share_link = can_share_link(request)
+    return [invoice_response(inv, share_link=share_link) for inv in invoices]
 
 
 @router.get("/{invoice_id}", response_model=InvoiceResponse)
-def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
+def get_invoice(invoice_id: int, request: Request, db: Session = Depends(get_db)):
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    resp = InvoiceResponse.model_validate(inv)
-    if inv.customer:
-        resp.customer_name = inv.customer.name
-    return resp
+    return invoice_response(inv, share_link=can_share_link(request))
 
 
 def _check_fair_value(fair_value_amount, total) -> None:

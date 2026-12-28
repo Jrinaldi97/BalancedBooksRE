@@ -15,6 +15,7 @@ from app.database import get_db
 from app.models.settings import DEFAULT_SETTINGS
 from app.services.settings_service import (
     ENCRYPTED_SETTINGS_KEYS,
+    FEED_STATE_KEYS,
     SECRET_PLACEHOLDER,
     SettingValueError,
     clean_setting_value,
@@ -162,6 +163,10 @@ def update_settings(
         {k: v for k, v in data.model_dump().items() if k in DEFAULT_SETTINGS},
     )
     incoming = data.model_dump()
+    if incoming.get("company_name") is not None and not isinstance(
+        incoming["company_name"], str
+    ):
+        raise HTTPException(status_code=422, detail="Company name must be text.")
     if incoming.get("company_name"):
         from app.services.company_service import (
             _current_company_file,
@@ -185,10 +190,10 @@ def update_settings(
     cleaned = {}
     problems = []
     for key, value in data.model_dump().items():
-        if key not in DEFAULT_SETTINGS:
+        if key not in DEFAULT_SETTINGS or key in FEED_STATE_KEYS:
             continue
         allowed = ENUM_SETTINGS.get(key)
-        if allowed is not None and value not in allowed:
+        if allowed is not None and (not isinstance(value, str) or value not in allowed):
             raise HTTPException(
                 status_code=422,
                 detail=f"{key} must be one of: {', '.join(sorted(allowed))}",

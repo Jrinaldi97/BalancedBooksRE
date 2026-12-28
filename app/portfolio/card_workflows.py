@@ -140,6 +140,7 @@ def import_card_activity(db, data, actor):
             ],
         ),
         actor,
+        issuer_card_id=card.id,
     )
     for ident in result["observation_ids"]:
         observation = svc.get(db, m.BankObservation, ident)

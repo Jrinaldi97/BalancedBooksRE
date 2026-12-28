@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.routes._helpers import reject_null_updates
+from app.routes.invoices.visibility import require_sender
 from app.models.email_templates import EmailTemplate
 from app.schemas.common import StrictModel
 from app.schemas.email_templates import (
@@ -108,6 +109,7 @@ def preview_template(
     see an edit before committing it, rather than saving over a working
     template to find out. Read-only — nothing is written, nothing is mailed.
     """
+    require_sender(request)
     from jinja2 import TemplateError
 
     from app.models.invoices import Invoice

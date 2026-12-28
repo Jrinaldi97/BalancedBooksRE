@@ -19,8 +19,33 @@ from app.services.accounting import create_journal_entry, reversing_lines
 from app.services.bank_posting import assert_not_reconciled, release_statement_links
 from app.services.closing_date import check_closing_date
 from app.services.safe_errors import safe_message
+from app.services.voids import voided_transaction_ids
 
 router = APIRouter(prefix="/api/journal", tags=["journal"])
+
+# The document's own void also updates allocations, status, deposit links
+# and other source records. Reversing only its journal bypasses those checks
+# and can reverse the same document twice (SlowBooks #661).
+_VOID_AT_SOURCE = {
+    "invoice": "invoice",
+    "invoice_edit": "invoice",
+    "payment": "payment",
+    "payment_apply": "payment",
+    "bill": "bill",
+    "bill_edit": "bill",
+    "bill_payment": "bill payment",
+    "expense": "expense",
+    "credit_memo": "credit memo",
+    "vendor_credit": "vendor credit",
+    "deposit": "deposit",
+    "bank_entry": "bank entry",
+    "transfer": "transfer",
+    "cc_charge": "credit card charge",
+    "in_kind_gift": "in-kind gift",
+    "job_cost": "job cost",
+    "functional_allocation": "functional allocation",
+    "restriction_release": "restriction release",
+}
 
 
 def _line_dict(line, acct) -> dict:
@@ -68,14 +93,7 @@ def list_journal_entries(source_type: str = None, db: Session = Depends(get_db))
         )
     entries = q.order_by(Transaction.date.desc()).all()
     accounts = {a.id: a for a in db.query(Account).all()}
-    from app.services.qbo_documents import REVERSALS
-
-    voided = {
-        source_id
-        for (source_id,) in db.query(Transaction.source_id).filter(
-            Transaction.source_type.in_(REVERSALS), Transaction.source_id.isnot(None)
-        )
-    }
+    voided = voided_transaction_ids(db, (txn.id for txn in entries))
     results = []
     for txn in entries:
         lines_data = []
@@ -102,8 +120,6 @@ def get_journal_entry(entry_id: int, db: Session = Depends(get_db)):
     txn = db.query(Transaction).filter(Transaction.id == entry_id).first()
     if not txn:
         raise HTTPException(status_code=404, detail="Journal entry not found")
-    from app.services.qbo_documents import reversed_already
-
     accounts = {a.id: a for a in db.query(Account).all()}
     lines_data = []
     for line in txn.lines:
@@ -117,7 +133,7 @@ def get_journal_entry(entry_id: int, db: Session = Depends(get_db)):
         lines=lines_data,
         total_debit=float(sum(line.debit for line in txn.lines)),
         total_credit=float(sum(line.credit for line in txn.lines)),
-        voided=reversed_already(db, txn),
+        voided=txn.id in voided_transaction_ids(db, [txn.id]),
     )
 
 
@@ -185,9 +201,14 @@ def void_journal_entry(entry_id: int, db: Session = Depends(get_db)):
     from app.models.qbo_mapping import QBOMapping
     from app.services import qbo_documents
 
-    if qbo_documents.reversed_already(db, txn):
+    if txn.id in voided_transaction_ids(db, [txn.id]):
         raise HTTPException(
             status_code=400, detail="This journal entry has already been voided."
+        )
+    if label := _VOID_AT_SOURCE.get(txn.source_type):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Void the {label} itself to reverse this posting with it.",
         )
     from_qbo = txn.source_type in {"qbo_ledger", "qbo_journal"}
     if from_qbo:

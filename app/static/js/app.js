@@ -649,6 +649,8 @@ const App = {
     // with the read-only note, and for some records it is the only view.
     // Reads stay too: View, Print, Save PDF, reports and IIF/CSV exports.
     WRITE_ACTIONS: new Set([
+        'PortfolioPage.importForm', 'PortfolioPage.newEntity', 'PortfolioPage.newBank', 'PortfolioPage.newProperty',
+        'PortfolioPage.paymentRail', 'PortfolioPage.classify', 'PortfolioPage.resolve', 'PortfolioPage.savePack',
         'InvoicesPage.void', 'InvoicesPage.markSent', 'InvoicesPage.duplicate', 'InvoicesPage.uploadAttachment',
         'InvoicesPage.deleteAttachment', 'InvoicesPage.showApplyCredit', 'InvoicesPage.showWriteOff',
         'InvoicesPage.emailInvoice', 'InvoicesPage.copyPaymentLink', 'InvoicesPage.checkPaymentStatus',
@@ -714,7 +716,13 @@ const App = {
                     .some(b => (b.textContent || '').trim() === 'View');
             if (label.startsWith('+') || headerAction || editBesideView
                 || (call && App.WRITE_ACTIONS.has(call[1]))) {
-                el.classList.add('hidden');
+                // Keep the payment rail visible as register text after removing
+                // the edit button, including on a refresh or a filter change.
+                if (call && call[1] === 'PortfolioPage.paymentRail') {
+                    el.replaceWith(document.createTextNode(el.textContent));
+                } else {
+                    el.classList.add('hidden');
+                }
             }
         });
     },
@@ -1500,6 +1508,12 @@ const App = {
         // addressed dialog (a report, a document, a page) and from the
         // page they fire. Alt+D, the theme, fires anywhere but a field.
         document.addEventListener('keydown', (e) => {
+            // A native dialog owns its keys. Never let a background shortcut
+            // replace a bank preview or change screens behind a modal form.
+            if (document.querySelector('dialog.re-dialog[open]')) {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'k') e.preventDefault();
+                return;
+            }
             const alt = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
             const editing = !!(e.target && e.target.closest && e.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
             const letter = (code) => alt && !editing && e.code === code;
@@ -1552,7 +1566,10 @@ const App = {
                 const overlay = $('#modal-overlay');
                 if (overlay && !overlay.classList.contains('hidden')) { if (e.key === 'k') e.preventDefault(); return; }
                 const search = $('#global-search');
-                if (search) { search.focus(); e.preventDefault(); }
+                if (search?.hidden && document.querySelector('.re-workspace')) {
+                    e.preventDefault();
+                    PortfolioRegisters.find();
+                } else if (search && !search.hidden) { search.focus(); e.preventDefault(); }
             }
         });
 

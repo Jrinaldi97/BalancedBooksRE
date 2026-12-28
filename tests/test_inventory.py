@@ -313,3 +313,22 @@ def test_valuation_sums_across_tracked_items(client, db_session, seed_accounts):
     assert body["item_count"] >= 1
     # 5 * 10.00 = 50.00 (may be more if other tests in the same txn leaked)
     assert body["total_value"] >= 50.0
+
+
+def test_retired_stock_keeps_value_until_quantity_is_zero(
+    client, db_session, seed_accounts
+):
+    vendor = _seed_vendor(db_session)
+    item = _mk_tracked_item(db_session, seed_accounts)
+    _create_bill_for_inventory(client, vendor.id, item.id, qty=4, unit_cost="17.50")
+    before = client.get("/api/items/valuation").json()
+    assert before["total_value"] == 70 and before["low_stock_count"] == 1
+    item.is_active = False
+    db_session.commit()
+    after = client.get("/api/items/valuation").json()
+    assert after["total_value"] == 70 and after["item_count"] == 1
+    assert after["low_stock_count"] == 0
+    other = _mk_tracked_item(db_session, seed_accounts, name="Retired, zero stock")
+    other.is_active = False
+    db_session.commit()
+    assert client.get("/api/items/valuation").json() == after

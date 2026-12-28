@@ -23,7 +23,7 @@
 </style>
 </head>
 <body>
-    <div class="form-title">Form 1096</div>
+    <div class="form-title">Form 1096 worksheet</div>
     <div class="form-sub">
         Annual Summary and Transmittal of U.S. Information Returns
         &bull; Tax Year {{ year }}
@@ -47,6 +47,9 @@
         </div>
     </div>
 
+    {% if review.threshold is none %}
+    <p>Confirm the applicable year and USD conversion. The NEC threshold is unavailable and no transmittal totals were calculated.</p>
+    {% else %}
     <div class="totals">
         <div class="total-box">
             <div class="box-label">Box 3 &mdash; Number of Forms (1099-NEC)</div>
@@ -63,26 +66,25 @@
             <tr>
                 <th>Recipient</th>
                 <th>TIN</th>
-                <th style="text-align:right;">Box 1 Amount</th>
+                <th style="text-align:right;">Box {{ "1a" if year >= 2026 else "1" }} Amount</th>
             </tr>
         </thead>
         <tbody>
         {% for v in vendors %}
             <tr>
-                <td>{{ v.name }}</td>
+                <td>{{ v.name }}{% if v.threshold_records > 1 %} ({{ v.threshold_records }} records total {{ v.combined_paid | currency }}){% endif %}</td>
                 <td>{{ v.tax_id or 'MISSING' }}</td>
                 <td class="r">{{ v.total_paid | currency }}</td>
             </tr>
         {% endfor %}
         {% if not vendors %}
-            <tr><td colspan="3">No reportable 1099-NEC forms for {{ year }}.</td></tr>
+            <tr><td colspan="3">No payments met the general NEC threshold for {{ year }}.</td></tr>
         {% endif %}
         </tbody>
     </table>
 
-    <div class="footer">
-        Transmittal covers 1099-NEC forms only. Vendors below the $600
-        threshold are excluded from this summary.
-    </div>
+    <p class="footer">Includes one row per positive vendor record meeting the general NEC screen of {{ review.threshold | currency }}, alone or together with matching records.</p>
+    {% endif %}
+    <div class="footer">{{ review.scope }}</div>
 </body>
 </html>

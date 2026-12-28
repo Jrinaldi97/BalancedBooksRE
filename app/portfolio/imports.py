@@ -5,9 +5,82 @@ import csv
 import hashlib
 import io
 import json
+import re
 from datetime import datetime, date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from app.portfolio.service import fail, Problem
+
+
+def _delimited_reader(text, *, tsv):
+    """Read one explicit Excel separator or one unambiguous header separator.
+
+    The original text stays intact, including physical line numbers and
+    embedded newlines inside quoted bank descriptions.
+    """
+    stream = io.StringIO(text, newline="")
+    skipped = 0
+    while True:
+        start = stream.tell()
+        line = stream.readline()
+        if not line:
+            fail("empty_file", "The statement has no header row")
+        if line.strip():
+            break
+        skipped += 1
+    marker = line.strip(" \r\n")
+    if marker.startswith('"') and marker.endswith('"'):
+        marker = marker[1:-1]
+    if marker[:4].lower() == "sep=":
+        delimiter = marker[4:]
+        if delimiter not in (",", ";", "\t"):
+            fail("invalid_header", "Use comma, semicolon or tab after sep=")
+        skipped += 1
+    else:
+        separators = set()
+        quoted = False
+        for char in line:
+            if char == '"':
+                quoted = not quoted
+            elif not quoted and char in ",;\t":
+                separators.add(char)
+        if len(separators) != 1:
+            fail(
+                "invalid_header",
+                "Use one unambiguous header separator (comma, semicolon or tab), or add sep=",
+            )
+        delimiter = separators.pop()
+        stream.seek(start)
+    if tsv and delimiter != "\t":
+        fail("file_type", "A .tsv statement needs a tab-separated header")
+    return csv.reader(stream, delimiter=delimiter, strict=True), skipped
+
+
+def _money(value, row_number):
+    """Require explicit USD formatting. Never read decimal comma 12,34 as $1,234."""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return 0  # unused side of a separate credit/debit pair
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1]
+    text = re.sub(r"^([+-]?)\$\s*", r"\1", text)
+    if not re.fullmatch(
+        r"[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]*)?|\.[0-9]+)",
+        text,
+    ):
+        fail(
+            "invalid_amount",
+            f"Row {row_number}: use a decimal point and only thousands-grouping commas",
+        )
+    number = Decimal(text.replace(",", ""))
+    if (
+        number.copy_abs() > Decimal("999999999999.99")
+        or len(text.partition(".")[2].rstrip("0")) > 2
+    ):
+        fail(
+            "invalid_amount",
+            f"Row {row_number}: USD amount must be in range and exact to cents",
+        )
+    return int(number * 100)
 
 
 def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
@@ -24,6 +97,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
         not isinstance(mapping, dict)
         or not mapping.get("date")
         or not (mapping.get("amount") or mapping.get("credit") or mapping.get("debit"))
+        or (mapping.get("amount") and (mapping.get("credit") or mapping.get("debit")))
     ):
         fail(
             "invalid_mapping",
@@ -60,11 +134,21 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
 
         if not content.startswith(b"PK\x03\x04"):
             fail("file_type", "The .xlsx filename must contain an XLSX ZIP workbook")
-        from zipfile import BadZipFile
+        from zipfile import BadZipFile, ZipFile
         from openpyxl.utils.exceptions import InvalidFileException
 
         try:
+            with ZipFile(io.BytesIO(content)) as archive:
+                if (
+                    sum(item.file_size for item in archive.infolist())
+                    > 100 * 1024 * 1024
+                ):
+                    fail("file_size", "Split workbooks larger than 100 MB uncompressed")
+                if any(item.flag_bits & 1 for item in archive.infolist()):
+                    fail("encrypted_workbook", "Export unencrypted workbook values")
             book = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
+        except Problem:
+            raise
         except (
             BadZipFile,
             InvalidFileException,
@@ -117,7 +201,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
             )
         finally:
             book.close()
-    elif filename.lower().endswith(".csv"):
+    elif filename.lower().endswith((".csv", ".tsv")):
         if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             try:
                 text = content.decode("utf-16")
@@ -135,15 +219,17 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
             content.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"))
             or "\0" in text
         ):
-            fail("file_type", "The .csv filename must contain a text CSV export")
-        reader = csv.reader(io.StringIO(text, newline=""))
+            fail("file_type", "Use a plain text CSV or TSV bank export")
+        reader, preamble = _delimited_reader(
+            text, tsv=filename.lower().endswith(".tsv")
+        )
         try:
             headers = next(reader, [])
         except csv.Error:
             fail("invalid_row", "The CSV header could not be read")
         rows = []
         while True:
-            physical_start = reader.line_num + 1
+            physical_start = preamble + reader.line_num + 1
             try:
                 row = next(reader, None)
             except csv.Error:
@@ -166,7 +252,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
     else:
         fail(
             "file_type",
-            "Import CSV, XLSX, BIFF XLS, OFX, QFX or QBO exports; link PDF statements as supporting documents",
+            "Import CSV, TSV, XLSX, BIFF XLS, OFX, QFX or QBO exports; link PDF statements as supporting documents",
         )
     header_names = [str(h or "") for h in headers]
     named_headers = [h for h in header_names if h]
@@ -177,19 +263,8 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
     if len(rows) > 20000:
         fail("row_limit", "Split exports into files of at most 20,000 rows")
 
-    def money(value):
-        text = str(value or "0").strip().replace("$", "").replace(",", "")
-        if text.startswith("(") and text.endswith(")"):
-            text = "-" + text[1:-1]
-        try:
-            number = Decimal(text)
-        except InvalidOperation:
-            fail("invalid_amount", f"Invalid bank amount: {text[:50]}")
-        if not number.is_finite() or number * 100 != (number * 100).to_integral_value():
-            fail("invalid_amount", "Bank amounts must be finite and exact to cents")
-        return int(number * 100)
-
     result = []
+    seen_ids = set()
     for number, row in zip(physical_rows, rows, strict=True):
         if all(v is None or str(v).strip() == "" for v in row.values()):
             continue
@@ -219,11 +294,33 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
             )
         except ValueError:
             fail("invalid_date", f"Row {number}: date does not match {date_format}")
-        amount = (
-            money(cell("amount"))
-            if mapping.get("amount")
-            else money(cell("credit")) - money(cell("debit"))
-        )
+        if mapping.get("amount"):
+            amount = _money(cell("amount"), number)
+        else:
+            credit = _money(cell("credit"), number)
+            debit = _money(cell("debit"), number)
+            if credit < 0 or debit < 0:
+                fail(
+                    "invalid_amount",
+                    f"Row {number}: use nonnegative debit and credit columns "
+                    "or map a single signed amount column",
+                )
+            if credit and debit:
+                fail("invalid_amount", f"Row {number} has both a credit and a debit")
+            amount = credit - debit
+        if not amount:
+            fail("zero_amount", f"Row {number} has no movement")
+        external_id = cell("external_id")
+        if external_id not in ("", None):
+            external_id = str(external_id)
+            if external_id != external_id.strip() or external_id in seen_ids:
+                fail(
+                    "bank_identity",
+                    f"Row {number}: use unique transaction IDs without surrounding spaces",
+                )
+            seen_ids.add(external_id)
+        else:
+            external_id = None
         rail = str(cell("payment_rail") or "").strip() or None
         if rail is not None:
             from app.portfolio.payment_rails import PAYMENT_RAILS
@@ -242,11 +339,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
                 "amount_cents": amount,
                 "description": str(cell("description") or ""),
                 "reference": str(cell("reference") or ""),
-                "external_id": (
-                    str(cell("external_id"))
-                    if cell("external_id") not in ("", None)
-                    else None
-                ),
+                "external_id": external_id,
             }
         )
     if not result:
@@ -300,6 +393,7 @@ def _portfolio_ofx(content, filename):
                 "description": description,
                 "reference": txn["check_number"],
                 "external_id": ident,
+                "external_id_kind": "ofx_fitid",
             }
         )
     return {
@@ -335,11 +429,19 @@ def preview_bank_file(
             "Continue with the first page's preview digest, source file and parsing options",
         )
     rows = packet["rows"]
+    amounts = [row["amount_cents"] for row in rows]
     return {
         **packet,
         "rows": rows[offset : offset + limit],
         "offset": offset,
         "preview_digest": preview_digest,
         "row_count": len(rows),
+        "totals": {
+            "positive_rows": sum(n > 0 for n in amounts),
+            "negative_rows": sum(n < 0 for n in amounts),
+            "positive_cents": sum(n for n in amounts if n > 0),
+            "negative_cents": sum(n for n in amounts if n < 0),
+            "net_cents": sum(amounts),
+        },
         "next_offset": offset + limit if offset + limit < len(rows) else None,
     }

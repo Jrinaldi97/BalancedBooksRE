@@ -55,7 +55,7 @@ def _record_sqlite_usage(factory, bind, token_id, now):
                         .first()
                     )
                     if row is not None and _usage_due(row.last_used_at, now):
-                        row.last_used_at = now
+                        row.last_used_at = now.replace(tzinfo=None)
                         db.commit()  # Preserve the normal ORM audit event.
             except OperationalError as error:
                 code = getattr(error.orig, "sqlite_errorcode", None)
@@ -85,12 +85,14 @@ def resolve(bearer: str) -> dict | None:
         if row is None:
             return None
         principal = {"label": row.label, "role": row.role}
+        # Compare in UTC but store UTC without a zone in the DateTime column.
+        # Otherwise PostgreSQL converts to its own local clock (SlowBooks 511fc65f).
         now = datetime.now(timezone.utc)
         if not _usage_due(row.last_used_at, now):
             return principal
         bind = db.get_bind()
         if bind.dialect.name != "sqlite":
-            row.last_used_at = now
+            row.last_used_at = now.replace(tzinfo=None)
             db.commit()
             return principal
         token_id = row.id

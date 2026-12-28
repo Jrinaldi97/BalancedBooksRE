@@ -28,13 +28,18 @@ import os
 import socket
 from time import monotonic
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from sqlalchemy.orm import Session
 
-from app.services.ofx_import import import_transactions
+from app.services.feed_names import last_four_only
+from app.services.ofx_import import (
+    ConflictingBankIdentity,
+    UnreadableStatement,
+    _clean_amount,
+    import_transactions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +331,12 @@ def history_windows(
     return windows
 
 
+def _transaction_id(txn: dict) -> str:
+    """A numeric zero is an ID. A missing value supplies no identity."""
+    value = txn.get("id")
+    return str(value).strip() if type(value) in (str, int) else ""
+
+
 def fetch_history(access_url: str, since: date, until: date) -> dict:
     """Everything from `since` up to (not including) `until`, one request per
     slice, merged into one answer shaped like fetch_accounts': each account
@@ -349,11 +360,23 @@ def fetch_history(access_url: str, since: date, until: date) -> dict:
             else:
                 merged = {**acct, "transactions": accounts[key]["transactions"]}
             for txn in txns:
-                txn_id = str(txn.get("id", ""))
-                if txn_id and txn_id in seen[key]:
+                # A pending authorization in one window cannot consume the
+                # posted payment in another. Preserve conflicting posted facts
+                # for the importer's identity check instead of hiding one.
+                if txn.get("pending"):
+                    continue
+                txn_id = _transaction_id(txn)
+                signature = (
+                    txn_id,
+                    str(txn.get("posted") or txn.get("transacted_at")),
+                    str(txn.get("amount")),
+                    str(txn.get("payee") or txn.get("description") or ""),
+                    str(txn.get("memo") or txn.get("description") or ""),
+                )
+                if txn_id and signature in seen[key]:
                     continue
                 if txn_id:
-                    seen[key].add(txn_id)
+                    seen[key].add(signature)
                 merged["transactions"].append(txn)
             accounts[key] = merged
         for err in data.get("errors", []) or []:
@@ -366,19 +389,33 @@ def fetch_history(access_url: str, since: date, until: date) -> dict:
     }
 
 
+def display_account(account: dict) -> dict:
+    """Project both fresh and legacy cached summaries for the mapping screen.
+
+    Keep the bridge ID exact. A masked label can be shared by two accounts.
+    """
+    result = {k: account[k] for k in ("id", "currency", "balance") if k in account}
+    for field in ("name", "org"):
+        if field in account:
+            result[field] = last_four_only(str(account[field] or ""))
+    return result
+
+
 def account_summaries(data: dict) -> list[dict]:
     """UI-facing snapshot of the bridge's accounts (no transactions)."""
     out = []
     for acct in data.get("accounts", []):
         org = acct.get("org") or {}
         out.append(
-            {
-                "id": str(acct.get("id", "")),
-                "name": str(acct.get("name", "")),
-                "org": str(org.get("name") or org.get("domain") or ""),
-                "currency": str(acct.get("currency", "")),
-                "balance": str(acct.get("balance", "")),
-            }
+            display_account(
+                {
+                    "id": str(acct.get("id", "")),
+                    "name": str(acct.get("name", "")),
+                    "org": str(org.get("name") or org.get("domain") or ""),
+                    "currency": str(acct.get("currency", "")),
+                    "balance": str(acct.get("balance", "")),
+                }
+            )
         )
     return out
 
@@ -389,21 +426,32 @@ def to_import_rows(sf_account: dict) -> tuple[list[dict], list[str]]:
     Skips pending transactions (their ids are not stable until posted).
     """
     rows, errors = [], []
-    name = str(sf_account.get("name", "")) or str(sf_account.get("id", ""))
+    # Only the diagnostic label is shortened. Import IDs, dates, payees,
+    # amounts and transaction descriptions remain the original evidence.
+    name = last_four_only(
+        str(sf_account.get("name", "")) or str(sf_account.get("id", ""))
+    )
     for txn in sf_account.get("transactions", []):
         if txn.get("pending"):
             continue
-        txn_id = str(txn.get("id", "")).strip()
+        txn_id = _transaction_id(txn)
         posted = txn.get("posted") or txn.get("transacted_at")
         try:
-            amount = Decimal(str(txn.get("amount", "")))
             txn_date = datetime.fromtimestamp(int(posted), tz=timezone.utc).date()
-        except (InvalidOperation, TypeError, ValueError, OSError, OverflowError):
+        except (TypeError, ValueError, OSError, OverflowError):
             errors.append(f"{name}: skipped a transaction with malformed data")
             continue
         if not txn_id:
             errors.append(f"{name}: skipped a transaction without a stable id")
             continue
+        try:
+            amount = _clean_amount(txn.get("amount", ""))
+        except UnreadableStatement:
+            # Do not leave a rounded movement or advance the sync cursor past it.
+            raise ConflictingBankIdentity(
+                "A posted SimpleFIN transaction has an invalid amount. "
+                "Check that each amount is nonzero and exact to cents."
+            ) from None
         rows.append(
             {
                 "fitid": txn_id,
@@ -439,7 +487,7 @@ def sync_accounts(
     data: dict,
     account_map: dict[str, int],
 ) -> dict:
-    """Import every mapped bridge account's transactions. Returns totals."""
+    """Stage every mapped account. The sync route commits with its cache and date."""
     imported = skipped = 0
     warnings: list[str] = []
     by_id = {str(a.get("id", "")): a for a in data.get("accounts", [])}
@@ -454,10 +502,10 @@ def sync_accounts(
         rows, row_errors = to_import_rows(sf_account)
         warnings.extend(row_errors)
         result = import_transactions(
-            db, bank_account_id, rows, import_source="simplefin"
+            db, bank_account_id, rows, import_source="simplefin", commit=False
         )
         imported += result["imported"]
         skipped += result["skipped"]
     for sf_error in data.get("errors", []):
-        warnings.append(str(sf_error))
+        warnings.append(last_four_only(str(sf_error)))
     return {"imported": imported, "skipped": skipped, "warnings": warnings}

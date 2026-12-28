@@ -15,6 +15,7 @@ Assignment = m.PayeeAssignment
 Tax = m.PayeeTax
 Observation = m.BankObservation
 Scope = m.AccountScope
+_SPACE = " \t\n\r\v\f\u00a0"
 
 
 def _latest(model, column, key):
@@ -245,7 +246,9 @@ def _observation_query(db):
             Observation.amount_cents != 0,
             *(
                 func.lower(
-                    func.coalesce(Observation.source[key].as_string(), "")
+                    func.trim(
+                        func.coalesce(Observation.source[key].as_string(), ""), _SPACE
+                    )
                 ).notin_(["pending", "declined"])
                 for key in ("activity_status", "status", "transaction_status")
             ),

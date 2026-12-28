@@ -296,6 +296,10 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("GET", "/api/portfolio/payee-directory"),
     ("GET", "/api/portfolio/payee-summary"),
     ("GET", "/api/portfolio/bank-accounts"),
+    ("GET", "/api/portfolio/property-summary"),
+    ("GET", "/api/portfolio/check-register"),
+    ("GET", "/api/portfolio/payee-payment-review"),
+    ("GET", "/api/portfolio/shortage-register"),
     ("GET", "/api/portfolio/cards/{card_id}/state"),
     # Compatibility alias for existing exact-key recovery clients.
     ("GET", "/api/portfolio/requests/{key:path}"),

@@ -36,9 +36,7 @@ VISIBLE_BUTTONS = """(label) => [...document.querySelectorAll('#page-content but
 def _start(browser, company, show="active"):
     page, handled = _open(browser, company)
     # the start-up splash sits over the page until it's dismissed
-    page.evaluate(
-        "() => { const s = document.getElementById('splash'); if (s) s.classList.add('hidden'); }"
-    )
+    page.evaluate("() => document.getElementById('splash-dismiss').click()")
     # the harness opens the lists on All; these start where a person does
     page.evaluate(
         "(v) => Object.keys(ActiveLists.KINDS).forEach(k => localStorage.setItem('slowbooks-show-' + k, v))",

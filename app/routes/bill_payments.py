@@ -16,9 +16,10 @@ from app.services.accounting import (
     create_journal_entry,
     get_ap_account_id,
     get_checking_account_id,
-    void_line_memo,
+    reversing_lines,
 )
 from app.services.closing_date import check_closing_date
+from app.services.voids import payment_reversed
 
 router = APIRouter(prefix="/api/bill-payments", tags=["bill_payments"])
 
@@ -247,7 +248,7 @@ def void_bill_payment(bill_payment_id: int, db: Session = Depends(get_db)):
     )
     if not payment:
         raise HTTPException(status_code=404, detail="Bill payment not found")
-    if payment.is_voided:
+    if payment_reversed(db, payment):
         raise HTTPException(status_code=400, detail="Bill payment already voided")
     check_closing_date(db, payment.date)
     # The bill's view offers Void on each payment now. A check that cleared
@@ -265,15 +266,7 @@ def void_bill_payment(bill_payment_id: int, db: Session = Depends(get_db)):
             .filter(TransactionLine.transaction_id == payment.transaction_id)
             .all()
         )
-        reverse_lines = [
-            {
-                "account_id": ol.account_id,
-                "debit": ol.credit,
-                "credit": ol.debit,
-                "description": void_line_memo(ol.description),
-            }
-            for ol in original_lines
-        ]
+        reverse_lines = reversing_lines(original_lines)
         if reverse_lines:
             vendor = db.query(Vendor).filter(Vendor.id == payment.vendor_id).first()
             vname = vendor.name if vendor else "Unknown"

@@ -2,18 +2,20 @@
 
 from sqlalchemy import func, select, Integer, cast
 from app.models.accounts import Account
-from app.models.transactions import TransactionLine
+from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
 from app.portfolio.agent_exports import book_digest
 from app.portfolio.reports import read_snapshot
-from app.portfolio.service import fail
+from app.portfolio.service import fail, get
 
 
-def bank_accounts(db, entity_id, after_id, limit, expected):
+def bank_accounts(db, entity_id, after_id, limit, expected, as_of=None):
     read_snapshot(db)
     stamp = book_digest(db)
     if (after_id or expected is not None) and expected != stamp:
         fail("stale_export", "Restart the account overview")
+    if entity_id is not None:
+        get(db, m.Entity, entity_id)
     sc = m.AccountScope
     q = (
         db.query(
@@ -43,36 +45,48 @@ def bank_accounts(db, entity_id, after_id, limit, expected):
             ),
         )
         .join(m.JournalScope, m.JournalScope.transaction_id == line.transaction_id)
-        .filter(line.account_id.in_(ids))
+        .join(Transaction, Transaction.id == line.transaction_id)
+        .filter(line.account_id.in_(ids), Transaction.date <= as_of if as_of else True)
         .group_by(line.account_id)
         .all()
     )
     rec = m.Reconciliation
-    reconciled = dict(
-        db.query(rec.account_id, func.max(rec.end))
+    reconciled = {
+        row.account_id: row
+        for row in db.query(
+            rec.account_id, rec.id, rec.end, rec.ending_cents, rec.document_id
+        )
         .filter(
             rec.account_id.in_(ids),
+            rec.end <= as_of if as_of else True,
             ~rec.id.in_(select(m.ReconciliationRevision.supersedes_id)),
         )
-        .group_by(rec.account_id)
-        .all()
-    )
+        .order_by(rec.end, rec.id)
+    }
     card = m.CardIdentity
     coverage = m.CardCoverage
-    covered = dict(
-        db.query(card.account_id, func.max(coverage.end))
+    covered = {
+        row.account_id: row
+        for row in db.query(
+            card.account_id,
+            card.id.label("card_id"),
+            coverage.id,
+            coverage.end,
+            coverage.ending_liability_cents.label("ending_cents"),
+            coverage.document_id,
+        )
         .join(coverage, coverage.card_id == card.id)
         .filter(
             card.account_id.in_(ids),
+            coverage.end <= as_of if as_of else True,
             ~coverage.id.in_(
                 select(coverage.supersedes_id).where(
                     coverage.supersedes_id.is_not(None)
                 )
             ),
         )
-        .group_by(card.account_id)
-        .all()
-    )
+        .order_by(coverage.end, coverage.id)
+    }
     obs = m.BankObservation
     review = m.ReviewItem
     flags = {
@@ -81,12 +95,21 @@ def bank_accounts(db, entity_id, after_id, limit, expected):
             obs.account_id, func.count(review.id), func.count(func.distinct(obs.id))
         )
         .join(review, review.observation_id == obs.id)
-        .filter(obs.account_id.in_(ids), review.status == "open")
+        .filter(
+            obs.account_id.in_(ids),
+            review.status == "open",
+            obs.date <= as_of if as_of else True,
+        )
         .group_by(obs.account_id)
     }
     rows = []
     for aid, role, eid, owner, name, active in page[:limit]:
         count, distinct = flags.get(aid, (0, 0))
+        reconciliation = reconciled.get(aid)
+        period = covered.get(aid)
+        # Older cards may also have a generic signed reconciliation.
+        # Only issuer coverage establishes a card statement and its liability.
+        statement = reconciliation if role == "bank" else period
         rows.append(
             dict(
                 account_id=aid,
@@ -97,16 +120,31 @@ def bank_accounts(db, entity_id, after_id, limit, expected):
                 active=active,
                 balance_cents=totals.get(aid, 0) * (1 if role == "bank" else -1),
                 last_reconciliation_end=(
-                    reconciled[aid].isoformat() if aid in reconciled else None
+                    reconciliation.end.isoformat() if reconciliation else None
                 ),
-                card_coverage_end=covered[aid].isoformat() if aid in covered else None,
+                last_reconciliation_id=reconciliation.id if reconciliation else None,
+                card_coverage_end=period.end.isoformat() if period else None,
+                card_coverage_id=period.id if period else None,
+                last_statement_end=statement.end.isoformat() if statement else None,
+                last_statement_ending_cents=(
+                    statement.ending_cents if statement else None
+                ),
+                last_statement_document_id=statement.document_id if statement else None,
                 open_linked_flags=count,
                 flagged_observations=distinct,
             )
         )
     return dict(
         book_digest=stamp,
+        as_of=as_of.isoformat() if as_of else None,
         accounts=rows,
         next_after_id=ids[-1] if len(page) > limit else None,
-        scope="All posted ledger dates. Bank cash and card liabilities are positive in their normal direction. Only reviews linked to observations are counted. Coverage dates do not certify completeness or agreement.",
+        scope=(
+            "Ledger, observations and completed intervals through the inclusive cutoff. "
+            if as_of
+            else "All posted ledger dates. "
+        )
+        + "Bank cash and card liabilities are positive in their normal direction. "
+        "Card statements use issuer coverage only. Linked flags use current open status. "
+        "The most recent statement can predate the balance. Its end date does not certify coverage or agreement.",
     )
