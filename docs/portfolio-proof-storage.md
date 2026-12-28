@@ -2,15 +2,13 @@
 
 ## Reading a company's history
 
-For a prepared change, use `proposal_detail` to retrieve the preview and its status. Use `request_result` to recover the immutable receipt by its original key. A manifest looks up the current reviews and latest attestations for a group of keys. An empty lookup cannot rule out work still in progress.
+Use `proposal_detail` to retrieve a preview and its status. Use `request_result` to recover the immutable receipt by its original key. A manifest looks up the current reviews and latest attestations for a group of keys. An empty lookup cannot rule out work still in progress.
 
-SQLite schema `bb0010` adds indexes for open reviews, classified transfer links and proposal request keys. The first two contain only matching rows. The migration leaves historical proposals, receipts, reviews and audit records intact.
+SQLite revision `bb0010` indexed open reviews, classified transfers and proposal request keys. Revision `bb0011` adds lookup paths for dated ledger reads, reconciliation accounts, receipt event IDs and review IDs. It retires three indexes that duplicate integer primary keys and an unused audit username index on SQLite. The log still contains every attribution. SQLite can reuse released pages for new writes. The physical size may remain unchanged until a compact copy is made.
 
 ## How a large proposal is saved
 
-BBRE can compress new SQLite proposal previews, proposal copies of a committed result and their corresponding audit snapshots. The request, original receipt and review resolution remain in their existing representation. This change reduces future growth. Existing files keep their old history and gain the lookup indexes.
-
-The SQLite representation is a JSON object with the fields below. BBRE's model layer decodes it before the API, audit reader or proof export sees it.
+BBRE can compress SQLite proposal previews, their copies of a committed result, and selected large portfolio audit snapshots. The original requests, receipts, source events and review resolutions stay directly queryable. A normal upgrade leaves historical values in place. The SQLite representation is a JSON object with the fields below. BBRE's model layer decodes it before the API, audit reader or proof export sees it.
 
 | Field | Meaning |
 | --- | --- |
@@ -18,12 +16,36 @@ The SQLite representation is a JSON object with the fields below. BBRE's model l
 | `bytes` | Exact length of the uncompressed JSON bytes |
 | `sha256` | SHA-256 of those bytes |
 
-The encoder preserves JSON field order and escapes Unicode in the stream. Only payloads from 8 KiB through 32 MiB are eligible. Plain JSON remains when compression would increase the size. Reads enforce the length limit, require one complete stream and verify the digest before decoding. A corrupt proof raises an error. Keep a verified backup and recover the affected record from trusted history.
+Only payloads from 8 KiB through 32 MiB are eligible. Plain JSON remains when the encoded value would consume more space. Reads enforce the length limit, require one complete stream and verify the digest before decoding. A corrupt proof raises an error. Recover the affected record from trusted history.
 
-Use the native API or the current SQLAlchemy models to inspect full snapshots. A direct SQL reader of a compressed field must recognize the envelope. The storage digest checks the encoded content and is separate from the proposal digest, the accounting effect digest and independent verification of source evidence. Compression provides no confidentiality.
+Use the native API or current SQLAlchemy models to inspect full snapshots. A direct SQL reader of a compressed field must recognize the envelope. The storage digest checks the encoded content and is separate from the proposal digest, accounting effect digest and independent verification of source evidence. Compression provides no confidentiality.
+
+## Make a verified compact copy
+
+This optional Mac maintenance command creates a **separate snapshot** of an existing BBRE SQLite company at `bb0010` or `bb0011`. It never installs the result, changes the selected company or overwrites the input. The native plugin exposes only read-only storage diagnostics.
+
+1. Save a current private backup of the company, settings, local credential and active company selection. Keep the corresponding app and plugin. Preserve any external source documents.
+2. Pick a private local folder outside cloud sync. Have at least twice the logical company size free for the working snapshot and verified output, plus normal working headroom. Close writers first if you intend to replace the original later.
+3. In a terminal, substitute the registered filename from `context` for `example.db`. Use `portfolio.db` for the original portfolio. Choose a new destination name on a local filesystem supporting hard links.
+
+```sh
+umask 077
+private_dir="$(mktemp -d "$HOME/Library/Application Support/BBRE-copy.XXXXXXXX")" || exit 1
+"$HOME/Applications/BalancedBooksRE.app/Contents/MacOS/BalancedBooksRE" \
+  --company-file example.db \
+  --compact-company-copy "$private_dir/verified.db"
+```
+
+The command uses a read transaction and SQLite's backup API. Committed pages in a write-ahead log are included. SQLite can manage shared-memory files during a read. Never discard the original database's journal or sidecars. A writer committing after the snapshot starts will have newer work in the original only.
+
+The working copy can pack plain `re_proposals.preview` and `re_proposals.committed_result` values. It can also pack `audit_log.new_values` for proposals, reviews, events and cash classifications. It preserves original JSON bytes, including whitespace and escapes. Existing envelopes are never nested. The command builds a standalone file with `VACUUM INTO`, checks integrity and foreign keys, compares the schema and all table rows, and accepts only exact lossless conversions. It publishes with owner-only access after these checks. An existing destination or associated SQLite sidecar blocks publication.
+
+The JSON result reports both sizes, the number of packed values, tables and rows verified, and integrity results. Space savings depend on the available proof data and unused pages. The copy and backup require additional disk space until you decide which files to keep.
+
+**Do not register the snapshot as another independent company.** It inherits the same accounting history, company session identity and credential hashes. For a replacement, stop every writer, confirm there have been no intervening commits, retain the original and its recovery material, and use the same company filename, settings and credential. Reconnect to the intended company and compare the company identity, review count, journal totals and source-linked balances before resuming. Never place an older backup over newer work.
 
 ## Reporting controls
 
 A property report considers the original property and every potentially applicable allocation through the requested date. The projection then selects the effective component for that date. A component can enter or leave the property on a later revision. Reports batch event, fund and account lookups within one read snapshot. No report cache persists between requests.
 
-For compact review exports continue with the book digest. For proof pages use the proof digest. Start a new export if the source changed. Large manifest reads calculate the full receipt digest one result at a time.
+Continue review exports with the book digest. Continue proof pages with the proof digest. Start a new export if the source changed. Large manifest reads calculate the full receipt digest one result at a time.

@@ -47,6 +47,9 @@ def _build_identity():
                     key: manifest[key]
                     for key in (
                         "source_commit",
+                        "repository_tree",
+                        "bundle_inputs_sha256",
+                        "public_plugin_sha256",
                         "source_tree_sha256",
                         "built_at",
                         "dirty",
@@ -87,6 +90,19 @@ def company_session_id(db):
 
     row = db.query(Settings).filter_by(key=COMPANY_SESSION_SETTING).first()
     return row.value if row else None
+
+
+def connection_binding(session_id, schema_digest):
+    """Bind to the running build hash, never a build manifest's assertion."""
+    return {
+        "company_session_id": session_id,
+        "command_schema_digest": schema_digest,
+        **{
+            key: BUILD_IDENTITY[key]
+            for key in ("source_tree_sha256", "executable_sha256")
+            if BUILD_IDENTITY[key]
+        },
+    }
 
 
 def check_connection(db, expected, schema_digest):
@@ -174,8 +190,6 @@ def empty_verification():
 
 def compact_proofs(output, omitted):
     """Keep exact proof identity and scalar findings; recover full nested evidence."""
-    from app.portfolio.service import digest
-
     for key in (
         "assessment",
         "allocation_causal_proof",
@@ -185,7 +199,10 @@ def compact_proofs(output, omitted):
         value = output.get(key)
         if value is None:
             continue
-        size = len(json.dumps(value, default=str, separators=(",", ":")).encode())
+        encoded = json.dumps(
+            value, default=str, separators=(",", ":"), sort_keys=True
+        ).encode()
+        size = len(encoded)
         if size <= 4096:
             continue
         summary = {}
@@ -198,7 +215,7 @@ def compact_proofs(output, omitted):
                 or (isinstance(item, str) and len(item) <= 200)
             }
         output.setdefault("proof_summaries", {})[key] = {
-            "digest": digest(value),
+            "digest": sha256(encoded).hexdigest(),
             "json_bytes": size,
             "item_count": len(value),
             "summary": summary,
@@ -206,25 +223,34 @@ def compact_proofs(output, omitted):
         _omit(output, (key,), "", omitted)
 
 
+def effect_digest(result):
+    from app.portfolio.service import digest
+
+    return digest({k: v for k, v in result.items() if k != "replayed"})
+
+
 def operation_result(result, execution_state="committed", projection="full"):
     """API boundary states: call 'committed' only after the transaction commits."""
-    from app.portfolio.service import digest
     from urllib.parse import urlencode
 
-    output = deepcopy(result)
+    # Keep one independent copy of the fields we actually return. In large
+    # batches, copying every child at both levels doubled peak memory.
+    output = {k: v for k, v in result.items() if k != "results"}
+    omitted = []
+    if projection == "compact":
+        if "proof_summaries" in output:
+            output["proof_summaries"] = dict(output["proof_summaries"])
+        compact_proofs(output, omitted)
+    output = deepcopy(output)
     output["execution_state"] = execution_state
     output["verification"] = empty_verification()
-    if "results" in output:
+    if "results" in result:
         output["results"] = [
             operation_result(child, execution_state, projection)
-            for child in output["results"]
+            for child in result["results"]
         ]
-    output["effect_digest"] = digest(
-        {k: v for k, v in result.items() if k != "replayed"}
-    )
+    output["effect_digest"] = effect_digest(result)
     if projection == "compact":
-        omitted = []
-        compact_proofs(output, omitted)
         for i, transition in enumerate(
             output.get("review_lifecycle", {}).get("transitions", [])
         ):

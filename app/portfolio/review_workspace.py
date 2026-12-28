@@ -52,7 +52,7 @@ def registered(db, doc_id, sha):
 def link_existing_card_journal(db, data, actor):
     from app.portfolio.service import fail, get, scope, cents
     from app.portfolio.observation_state import observation_state
-    from app.portfolio.reports import ledger
+    from app.portfolio.ledger_snapshot import LedgerSnapshot
 
     obs = get(db, m.BankObservation, data.observation_id)
     account = scope(db, obs.account_id)
@@ -85,6 +85,7 @@ def link_existing_card_journal(db, data, actor):
             m.BankObservation.account_id == obs.account_id,
             m.BankObservation.source["provider_transaction_id"].as_string() == ident,
         )
+        .limit(2)
         .all()
     )
     if linked != [(obs.id,)]:
@@ -101,6 +102,7 @@ def link_existing_card_journal(db, data, actor):
                 m.Event.source["id"].as_string() == ident,
             ),
         )
+        .limit(2)
         .all()
     )
     if len(matches) != 1:
@@ -156,8 +158,11 @@ def link_existing_card_journal(db, data, actor):
         or db.query(m.Event.id).filter_by(corrects_id=event.id).first()
     ):
         fail("journal_used", "Journal already has an association or correction chain")
+    projections = LedgerSnapshot(db, date.max, event_ids=[event.id]).project_bases(
+        date.max
+    )
     for basis in ("accrual", "modified_cash_bank_posting"):
-        rows = ledger(db, date.max, basis=basis, event_ids=[event.id])
+        rows = projections[basis]
         physical = [r for r in rows if r["role"] in ("bank", "credit_card")]
         if (
             len(physical) != 1
@@ -308,13 +313,12 @@ def link_observation_application(db, data, actor):
     if dst.date < src.date:
         fail("application_date", "Settlement precedes the source movement")
     if data.kind == "reimbursement" and not data.reverse:
-        from app.portfolio.observation_state import observation_states
-        from app.portfolio.reports import ledger
+        from app.portfolio.observation_state import observation_packets
 
         expenses = []
-        for state in observation_states(db, [src.id, dst.id]):
+        for _, projections in observation_packets(db, [src.id, dst.id]):
             costs = {}
-            for row in ledger(db, date.max, event_ids=state["event_ids"]):
+            for row in projections["accrual"]:
                 if row["role"] in {"expense", "cogs"}:
                     key = (row["entity_id"], row["account_id"])
                     costs[key] = (

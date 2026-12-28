@@ -33,6 +33,8 @@ class Probe:
 
     def getresponse(self):
         data = dict(native_listener=self.instance, status="ok", version=__version__)
+        nonce = self.calls[-1][2]["headers"]["X-BBRE-Challenge"]
+        data["native_proof"] = native._listener_proof(self.secret, self.tag, nonce)
         return SimpleNamespace(status=200, read=lambda count: json.dumps(data).encode())
 
     def close(self):
@@ -43,7 +45,9 @@ def _fixture(tmp_path):
     listener = native.NativeListener(tmp_path, "portfolio.db", Probe.port)
     probe = Probe()
     receipt = native._receipt(listener.credential, probe.port)
-    receipt.write_text(native._instance_tag(listener.credential, probe.instance))
+    probe.secret = b"z" * 32
+    probe.tag = native._instance_tag(listener.credential, probe.instance)
+    native._atomic_create(receipt, probe.secret.hex())
     return listener, probe
 
 
@@ -53,15 +57,19 @@ def test_native_liveness_is_specific_to_book_and_instance(tmp_path):
     assert not probe.auto_open
     other = tmp_path / "copy" / listener.credential.name
     other.parent.mkdir()
-    native._receipt(other, probe.port).write_text(
-        native._receipt(listener.credential, probe.port).read_text()
+    native._atomic_create(
+        native._receipt(other, probe.port),
+        native._receipt(listener.credential, probe.port).read_text(),
     )
     with pytest.raises(RuntimeError):
         native._verify_listener(probe, other)
     probe.instance = "2" * 32
     with pytest.raises(RuntimeError):
         native._verify_listener(probe, listener.credential)
-    assert all(c[1] == "/health" and "headers" not in c[2] for c in probe.calls)
+    assert all(
+        c[1] == "/health" and set(c[2]["headers"]) == {"X-BBRE-Challenge"}
+        for c in probe.calls
+    )
 
 
 def test_lost_owner_reconnects_before_mutation_but_never_replays_it(
@@ -107,4 +115,30 @@ def test_foreign_port_never_receives_a_bearer_token(tmp_path, monkeypatch):
     monkeypatch.setattr(http.client, "HTTPConnection", lambda *args, **kwargs: probe)
     probe.instance = "b" * 32
     assert not native.matching_server(probe.port, listener.credential)
-    assert probe.calls == [("GET", "/health", {})]
+    assert len(probe.calls) == 1
+    assert probe.calls[0][:2] == ("GET", "/health")
+    assert set(probe.calls[0][2]["headers"]) == {"X-BBRE-Challenge"}
+
+
+def test_old_health_response_is_insufficient_for_a_fresh_request(tmp_path, monkeypatch):
+    listener, probe = _fixture(tmp_path)
+    native._verify_listener(probe, listener.credential)
+    earlier = probe.getresponse()
+    monkeypatch.setattr(probe, "getresponse", lambda: earlier)
+    with pytest.raises(RuntimeError):
+        native._verify_listener(probe, listener.credential)
+    assert probe.calls[0][2] != probe.calls[1][2]
+
+
+def test_receipt_is_owner_only_and_never_followed_through_a_link(tmp_path):
+    listener, probe = _fixture(tmp_path)
+    marker = native._receipt(listener.credential, probe.port)
+    marker.chmod(0o644)
+    with pytest.raises(RuntimeError):
+        native._verify_listener(probe, listener.credential)
+    marker.chmod(0o600)
+    saved = tmp_path / "marker"
+    marker.rename(saved)
+    marker.symlink_to(saved)
+    with pytest.raises(RuntimeError):
+        native._verify_listener(probe, listener.credential)

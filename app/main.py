@@ -10,7 +10,6 @@
 # ============================================================================
 
 import logging
-import math
 import os
 import re as _re
 import time as _time
@@ -29,7 +28,6 @@ from starlette.middleware.sessions import SessionMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import DataError
@@ -406,7 +404,9 @@ async def lifespan(app: FastAPI):
             # from the secret-touching upgrader trips CodeQL's clear-text-
             # logging taint (alert #38), and the count isn't worth arguing.
             if upgrade_plaintext_secrets(_db):
-                print("Encrypted legacy plaintext secret settings at rest")
+                logging.getLogger(__name__).info(
+                    "Encrypted legacy plaintext secret settings at rest"
+                )
         finally:
             _db.close()
     except Exception:
@@ -569,55 +569,12 @@ app.add_exception_handler(DataError, _data_error_handler)
 # ---- Validation errors (422), in sentences ----
 # Keep field locations, constraints and messages for callers. Pydantic's
 # input can be the entire request body, including unrecognized credentials.
-def _json_safe(value):
-    """Keep validation diagnostics JSON-safe even for non-finite numbers."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    return value
-
-
-def _validation_diagnostic(error):
-    """Drop raw inputs and validator exceptions before any JSON encoding."""
-    diagnostic = {k: error[k] for k in ("type", "loc", "msg") if k in error}
-    context = error.get("ctx") or {}
-    bounds = {
-        k: context[k]
-        for k in (
-            "ge",
-            "gt",
-            "le",
-            "lt",
-            "min_length",
-            "max_length",
-            "max_digits",
-            "decimal_places",
-            "expected",
-            "multiple_of",
-        )
-        if k in context
-    }
-    if bounds:
-        diagnostic["ctx"] = bounds
-    # Pydantic embeds the supplied discriminator value in this message.
-    if diagnostic.get("type") == "union_tag_invalid":
-        diagnostic["msg"] = "Select a supported record type."
-    elif diagnostic.get("type") == "finite_number":
-        diagnostic["msg"] = "Enter a finite number. NaN and Infinity are invalid."
-    return diagnostic
-
-
 async def _request_validation_handler(request: Request, exc: RequestValidationError):
-    from app.services.validation_messages import with_messages
+    from app.services.validation_messages import validation_diagnostics, with_messages
 
     terms = _company_terms()
     wording = terms.text if terms.is_nonprofit else None
-    errors = _json_safe(
-        jsonable_encoder([_validation_diagnostic(e) for e in exc.errors()])
-    )
+    errors = validation_diagnostics(exc.errors())
     return JSONResponse(
         status_code=422,
         content={"detail": with_messages(errors, wording)},
@@ -1228,12 +1185,16 @@ async def favicon():
 
 
 @app.get("/health")
-async def health_check():
+async def health_check(request: Request):
     """Liveness probe. Always on, no auth. Used by load balancers,
     k8s probes, and uptime monitors."""
     result = {"status": "ok", "version": app.version}
     if getattr(app.state, "native_listener", None):
         result["native_listener"] = app.state.native_listener
+        challenge = request.headers.get("X-BBRE-Challenge", "")
+        sign = getattr(app.state, "native_proof", None)
+        if sign and _re.fullmatch("[0-9a-f]{64}", challenge):
+            result["native_proof"] = sign(challenge)
     return result
 
 

@@ -2,15 +2,19 @@
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
+from itertools import groupby, islice
 import json
+from operator import itemgetter
 from sqlalchemy import func, or_
+from sqlalchemy.orm import aliased
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
 from app.portfolio.agent_exports import book_digest
 from app.portfolio.ledger_snapshot import LedgerSnapshot
-from app.portfolio.observation_state import observation_states
+from app.portfolio.observation_state import observation_packets
 from app.portfolio.reports import read_snapshot
+from app.portfolio.schemas import MAX_ID
 from app.portfolio.service import fail, get, values
 from app.portfolio.review_workspace import Record, current_records
 
@@ -56,6 +60,12 @@ def register_page(
     account_ids=None,
     counts_only=False,
 ):
+    if any(
+        type(ident) is not int or not 1 <= ident <= MAX_ID
+        for scope in (entity_ids, account_ids)
+        for ident in scope or ()
+    ):
+        fail("invalid_id", "Choose positive scope IDs within the database range")
     if after_id and not expected:
         fail("stale_export", "Supply the first page's book digest")
     read_snapshot(db)
@@ -77,48 +87,65 @@ def register_page(
             m.BankObservation.account_id.in_(account_ids)
         )
         selected = selected.filter(oid.in_(observed))
-    # One grouped scan serves both the totals and the page cursor. Repeating
-    # the scope query for overlap makes SQLite revisit the full review history.
+    # Stream the grouped scan in cursor order. Only the current observation,
+    # per-code totals and one page of IDs need to survive a history-wide read.
     by_type = Counter()
-    flags_per_observation = Counter()
-    types_per_observation = Counter()
-    unlinked = 0
-    for code, ident, count in selected.with_entities(
-        review.code, oid, func.count()
-    ).group_by(review.code, oid):
-        by_type[code] += count
+    ids = []
+    unlinked = distinct = multiple_types = multiple_flags = 0
+    counts = (
+        selected.with_entities(oid, review.code, func.count())
+        .group_by(oid, review.code)
+        .order_by(oid, review.code)
+        .yield_per(256)
+    )
+    for ident, matches in groupby(counts, itemgetter(0)):
+        types = flags = 0
+        for _, code, count in matches:
+            by_type[code] += count
+            types += 1
+            flags += count
         if ident is None:
-            unlinked += count
-        else:
-            flags_per_observation[ident] += count
-            types_per_observation[ident] += 1
+            unlinked = flags
+            continue
+        distinct += 1
+        multiple_types += types > 1
+        multiple_flags += flags > 1
+        if not counts_only and ident > after_id and len(ids) <= limit:
+            ids.append(ident)
     summary = dict(
         book_digest=stamp,
         snapshot_utc=datetime.now(timezone.utc).isoformat(),
         flags=sum(by_type.values()),
-        distinct_transactions=len(flags_per_observation),
+        distinct_transactions=distinct,
         flags_without_observation=unlinked,
-        by_type=dict(by_type),
-        multiple_selected_types=sum(n > 1 for n in types_per_observation.values()),
-        multiple_selected_flags=sum(n > 1 for n in flags_per_observation.values()),
+        by_type=dict(sorted(by_type.items())),
+        multiple_selected_types=multiple_types,
+        multiple_selected_flags=multiple_flags,
     )
     if counts_only:
         return summary
-    ids = sorted(i for i in flags_per_observation if i > after_id)[: limit + 1]
+    if not ids:
+        return {**summary, "transactions": [], "next_after_id": None}
     groups = defaultdict(list)
     for rid, ident, code in (
         selected.with_entities(review.id, oid, review.code)
         .filter(oid.in_(ids[:limit]))
         .order_by(review.id)
     ):
-        groups[ident].append((rid, code))
+        groups[ident].append(dict(review_id=rid, code=code))
     open_flags = defaultdict(list)
-    for rid, ident, code in (
-        db.query(review.id, oid, review.code)
-        .filter(oid.in_(ids[:limit]), review.status == "open")
-        .order_by(review.id)
-    ):
-        open_flags[ident].append(dict(review_id=rid, code=code))
+    # An account filter selects whole observations. Code and entity filters
+    # can select just some of the open reviews on each observation.
+    if status == "open" and not codes and entity_ids is None:
+        for ident, flags in groups.items():
+            open_flags[ident] = [dict(flag) for flag in flags]
+    else:
+        for rid, ident, code in (
+            db.query(review.id, oid, review.code)
+            .filter(oid.in_(ids[:limit]), review.status == "open")
+            .order_by(review.id)
+        ):
+            open_flags[ident].append(dict(review_id=rid, code=code))
     from app.portfolio.payees import slots
 
     payees = slots(db, ids[:limit])
@@ -132,9 +159,7 @@ def register_page(
             {
                 "observation": values(obs),
                 "payee": payees.get(obs.id),
-                "selected_flags": [
-                    dict(review_id=r, code=c) for r, c in groups[obs.id]
-                ],
+                "selected_flags": groups[obs.id],
                 "all_open_flags": open_flags[obs.id],
             }
         )
@@ -173,7 +198,7 @@ def mappings(db, account_id=None, property_id=None, alias=None, as_of=None):
     ]
 
 
-def family_rows(db, state):
+def family_rows(db, state, projections=None):
     obs = state["observation"]
     oid = obs["id"]
     ids = state["event_ids"]
@@ -191,14 +216,19 @@ def family_rows(db, state):
     from app.services.audit_redaction import redact_row
 
     review_ids = [r["id"] for r in state["reviews"]]
-    for audit in (
-        db.query(AuditLog)
-        .filter(
-            AuditLog.table_name == "re_review_items", AuditLog.record_id.in_(review_ids)
-        )
-        .order_by(AuditLog.id)
-    ):
-        yield "Review history", None, redact_row(audit)
+    if review_ids:
+        table = AuditLog.table_name == "re_review_items"
+        if db.get_bind().dialect.name == "sqlite":
+            # With several IDs, SQLite otherwise prefers scanning every
+            # review audit in ID order over probing the record_id index.
+            table = func.likely(table)
+        for audit in (
+            db.query(AuditLog)
+            .filter(table, AuditLog.record_id.in_(review_ids))
+            .order_by(AuditLog.id)
+            .yield_per(8)
+        ):
+            yield "Review history", None, redact_row(audit)
     for e in db.query(m.Event).filter(m.Event.id.in_(ids)).order_by(m.Event.id):
         yield "Event", e.id, values(e)
     jids = db.query(m.JournalScope.transaction_id).filter(
@@ -240,34 +270,41 @@ def family_rows(db, state):
         .order_by(m.BasisAdjustment.id)
     ):
         yield "Basis adjustment", adj.event_id, values(adj)
-    projections = LedgerSnapshot(db, date.max, event_ids=ids).project_bases(
-        date.max, event_ids=ids
-    )
+    if projections is None:
+        projections = LedgerSnapshot(db, date.max, event_ids=ids).project_bases(
+            date.max, event_ids=ids
+        )
     for basis, lines in projections.items():
         for line in lines:
             yield "Effective " + basis, line["event_id"], line
-    for link, doc in (
+    links = (
         db.query(m.DocumentLink, m.Document)
         .join(m.Document, m.Document.id == m.DocumentLink.document_id)
         .filter(m.DocumentLink.event_id.in_(ids))
         .order_by(m.DocumentLink.id)
-    ):
+        .all()
+    )
+    locations = defaultdict(list)
+    if links:
+        for row in (
+            db.query(m.DocumentLocation)
+            .filter(m.DocumentLocation.document_id.in_({doc.id for _, doc in links}))
+            .order_by(m.DocumentLocation.id)
+        ):
+            locations[row.document_id].append(row)
+    for link, doc in links:
         yield "Linked document", link.event_id, {
             "link": values(link),
             "document": values(doc),
-            "locations": [
-                values(r)
-                for r in db.query(m.DocumentLocation)
-                .filter_by(document_id=doc.id)
-                .order_by(m.DocumentLocation.id)
-            ],
+            "locations": [values(r) for r in locations[doc.id]],
         }
-    for record in (
-        db.query(Record)
+    revision = aliased(Record)
+    for record, successor in (
+        db.query(Record, revision.id)
+        .outerjoin(revision, revision.supersedes_id == Record.id)
         .filter(or_(Record.observation_id == oid, Record.related_observation_id == oid))
         .order_by(Record.id)
     ):
-        successor = db.query(Record.id).filter_by(supersedes_id=record.id).scalar()
         yield "Workpaper revision", None, {
             **values(record),
             "superseded_by": successor,
@@ -301,16 +338,16 @@ def family_rows(db, state):
 
 
 def family_page(db, oid, offset, limit, expected):
-    from itertools import islice
-
+    if not 0 <= offset <= MAX_ID - limit - 1 or not 1 <= limit <= 200:
+        fail("export_bounds", "Choose a valid offset and 1 to 200 family rows")
     read_snapshot(db)
     stamp = book_digest(db)
     if (offset or expected) and expected != stamp:
         fail("stale_export", "Refresh the transaction family")
     from app.portfolio.payees import slots
 
-    state = observation_states(db, [oid])[0]
-    rows = list(islice(family_rows(db, state), offset, offset + limit + 1))
+    state, projections = next(observation_packets(db, [oid]))
+    rows = list(islice(family_rows(db, state, projections), offset, offset + limit + 1))
     return {
         "observation": state["observation"],
         "payee": slots(db, [oid]).get(oid),
@@ -387,7 +424,7 @@ def write_register(db, target, codes=None, status="open", expected=None):
 
     for i in range(0, len(ids), 50):
         payees = slots(db, ids[i : i + 50])
-        for state in observation_states(db, ids[i : i + 50]):
+        for state, projections in observation_packets(db, ids[i : i + 50]):
             obs = state["observation"]
             oid = obs["id"]
             payee = payees.get(oid, {})
@@ -433,7 +470,7 @@ def write_register(db, target, codes=None, status="open", expected=None):
                     )
 
             proof("Observation", obs["event_id"], obs)
-            for kind, event_id, record in family_rows(db, state):
+            for kind, event_id, record in family_rows(db, state, projections):
                 proof(kind, event_id, record)
     standalone = db.query(m.ReviewItem).filter(m.ReviewItem.observation_id.is_(None))
     if status:
@@ -457,6 +494,7 @@ def write_register(db, target, codes=None, status="open", expected=None):
 
 
 def save_register(db, folder, codes=None, status="open", expected=None):
+    from hashlib import file_digest
     from pathlib import Path
     import os
     import tempfile
@@ -464,15 +502,25 @@ def save_register(db, folder, codes=None, status="open", expected=None):
 
     folder = Path(folder)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or not folder.is_dir():
+        fail(
+            "export_location",
+            "Choose a local Exports directory without a symbolic link",
+        )
     fd, tmp = tempfile.mkstemp(prefix=".review-", dir=folder)
     path = folder / ("Review-register-" + uuid.uuid4().hex + ".xlsx")
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "w+b") as stream:
             summary = write_register(db, stream, codes, status, expected)
+            stream.flush()
+            os.fsync(stream.fileno())
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(0)
+            checksum = file_digest(stream, "sha256").hexdigest()
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
-    return {**summary, "path": str(path), "bytes": path.stat().st_size}
+    return {**summary, "path": str(path), "bytes": size, "sha256": checksum}
 
 
 def receipt_candidates(
@@ -490,7 +538,9 @@ def receipt_candidates(
 ):
     if start and end and end < start:
         fail("candidate_dates", "Choose an ordered search interval")
-    if not 1 <= limit <= 200 or after_id < 0:
+    if not 1 <= account_id <= MAX_ID or not -MAX_ID - 1 <= amount_cents <= MAX_ID:
+        fail("candidate_bounds", "Choose a valid account ID and signed cents")
+    if not 1 <= limit <= 200 or not 0 <= after_id <= MAX_ID:
         fail("export_bounds", "Choose a nonnegative cursor and 1 to 200 candidates")
     read_snapshot(db)
     stamp = book_digest(db)
@@ -526,20 +576,25 @@ def receipt_candidates(
     )
     page = rows[:limit]
     notes_by_id = defaultdict(list)
-    for record in (
-        current_records(db)
-        .filter(
-            Record.kind == "research",
-            Record.observation_id.in_([row.id for row in page]),
-        )
-        .order_by(Record.id)
-    ):
-        notes_by_id[record.observation_id].append(record.payload)
+    if page:
+        for record in (
+            current_records(db)
+            .filter(
+                Record.kind == "research",
+                Record.observation_id.in_([row.id for row in page]),
+            )
+            .order_by(Record.id)
+        ):
+            notes_by_id[record.observation_id].append(record.payload)
     alias_ids = {(row.source or {}).get("card_alias_id") for row in page} - {None}
-    aliases = {
-        row.id: row
-        for row in db.query(m.CardAlias).filter(m.CardAlias.id.in_(alias_ids))
-    }
+    aliases = (
+        {
+            row.id: row
+            for row in db.query(m.CardAlias).filter(m.CardAlias.id.in_(alias_ids))
+        }
+        if alias_ids
+        else {}
+    )
     results = []
     for obs in page:
         notes = notes_by_id[obs.id]
@@ -613,27 +668,43 @@ def movement_check(db, account_id, start, end, after_id, limit, expected):
     account = get(db, m.AccountScope, account_id)
     if account.role not in {"bank", "credit_card"}:
         fail("movement_account", "Choose a bank or issuer account")
-    observations = (
-        db.query(m.BankObservation)
+    observations = {}
+    by_event = defaultdict(list)
+    observed = unlinked = 0
+    for oid, event_id, day, amount, status in (
+        db.query(
+            m.BankObservation.id,
+            m.BankObservation.event_id,
+            m.BankObservation.date,
+            m.BankObservation.amount_cents,
+            m.BankObservation.status,
+        )
         .filter(
             m.BankObservation.account_id == account_id,
             m.BankObservation.date.between(start, end),
             m.BankObservation.status != "duplicate",
         )
         .order_by(m.BankObservation.id)
-        .all()
-    )
-    by_id = {o.id: o for o in observations}
-    by_event = defaultdict(list)
-    for obs in observations:
-        if obs.event_id:
-            by_event[obs.event_id].append(obs.id)
+        .yield_per(256)
+    ):
+        observations[oid] = (day, amount, status, event_id)
+        observed += amount
+        unlinked += status != "posted" or not event_id
+        if event_id:
+            by_event[event_id].append(oid)
     actual = defaultdict(int)
     unmatched = []
-    totals = defaultdict(int)
+    # Use line-level scalars, not an Event ORM result. Otherwise two real
+    # lines with the same event, date and amounts can collapse into one row.
     physical = (
         db.query(
-            m.Event, Transaction.date, TransactionLine.debit, TransactionLine.credit
+            m.Event.id,
+            m.Event.kind,
+            m.Event.source,
+            Transaction.date,
+            TransactionLine.id,
+            TransactionLine.debit,
+            TransactionLine.credit,
         )
         .select_from(TransactionLine)
         .join(Transaction, Transaction.id == TransactionLine.transaction_id)
@@ -644,62 +715,79 @@ def movement_check(db, account_id, start, end, after_id, limit, expected):
             Transaction.date.between(start, end),
         )
         .order_by(m.Event.id, TransactionLine.id)
+        .yield_per(256)
     )
-    events = {}
-    for event, day, debit, credit in physical:
-        totals[(event.id, day)] += cents(debit) - cents(credit)
-        events[event.id] = event
-    opening = 0
-    for (eid, day), amount in totals.items():
-        if not amount:
+    opening = movement = unmatched_count = 0
+    for eid, lines in groupby(physical, itemgetter(0)):
+        totals = defaultdict(int)
+        for _, kind, source, day, _, debit, credit in lines:
+            totals[day] += cents(debit) - cents(credit)
+        for day, amount in totals.items():
+            if not amount:
+                continue
+            if kind == "opening":
+                opening += amount
+                continue
+            movement += amount
+            src = source or {}
+            linked = src.get("observation_ids", [])
+            if not isinstance(linked, list):
+                fail("movement_source", f"Check observation references on event {eid}")
+            pointers = {
+                v
+                for v in (src.get("observation_id"), *linked, *by_event.get(eid, ()))
+                if type(v) is int and v in observations and observations[v][0] == day
+            }
+            if len(pointers) == 1:
+                actual[pointers.pop()] += amount
+            else:
+                if unmatched_count < after_id + limit:
+                    unmatched.append((eid, day, amount))
+                unmatched_count += 1
+
+    # Observation discrepancies precede unassigned journals. Count all of
+    # them but construct response dictionaries only for the requested page.
+    rows = []
+    differences = 0
+    for oid, (day, amount, status, event_id) in observations.items():
+        identified = actual.get(oid, 0)
+        if status == "posted" and event_id and identified == amount:
             continue
-        e = events[eid]
-        if e.kind == "opening":
-            opening += amount
-            continue
-        src = e.source or {}
-        pointers = {
-            v
-            for v in [
-                src.get("observation_id"),
-                *src.get("observation_ids", []),
-                *by_event[eid],
-            ]
-            if type(v) is int and v in by_id and by_id[v].date == day
-        }
-        if len(pointers) == 1:
-            actual[pointers.pop()] += amount
-        else:
-            unmatched.append(
-                {"event_id": eid, "date": day.isoformat(), "amount_cents": amount}
+        if after_id <= differences < after_id + limit:
+            rows.append(
+                {
+                    "type": "observation",
+                    "observation_id": oid,
+                    "date": day.isoformat(),
+                    "status": status,
+                    "observed_cents": amount,
+                    "identified_ledger_cents": identified,
+                }
             )
-    open_ids = [o.id for o in observations if o.status != "posted" or not o.event_id]
-    differences = [
-        {
-            "observation_id": o.id,
-            "date": o.date.isoformat(),
-            "status": o.status,
-            "observed_cents": o.amount_cents,
-            "identified_ledger_cents": actual[o.id],
-        }
-        for o in observations
-        if o.status != "posted" or not o.event_id or actual[o.id] != o.amount_cents
-    ]
-    findings = [{"type": "observation", **v} for v in differences] + [
-        {"type": "unassigned_journal", **v} for v in unmatched
-    ]
+        differences += 1
+    first = max(0, after_id - differences)
+    for eid, day, amount in unmatched[first : first + limit - len(rows)]:
+        rows.append(
+            {
+                "type": "unassigned_journal",
+                "event_id": eid,
+                "date": day.isoformat(),
+                "amount_cents": amount,
+            }
+        )
+    discrepancies = differences + unmatched_count
     return {
         "account_id": account_id,
         "start": start.isoformat(),
         "end": end.isoformat(),
         "book_digest": stamp,
         "observations": len(observations),
-        "observed_cents": sum(o.amount_cents for o in observations),
-        "ledger_movement_cents": sum(totals.values()) - opening,
+        "observed_cents": observed,
+        "ledger_movement_cents": movement,
         "opening_journal_cents": opening,
-        "unposted_or_unlinked": len(open_ids),
-        "discrepancies": len(findings),
-        "rows": findings[after_id : after_id + limit],
-        "next_offset": after_id + limit if len(findings) > after_id + limit else None,
+        "unposted_or_unlinked": unlinked,
+        "discrepancies": discrepancies,
+        "rows": rows,
+        "next_offset": after_id + limit if discrepancies > after_id + limit else None,
         "scope": "Original signed movements in the selected interval. Statement completeness and economic classification require separate evidence.",
     }

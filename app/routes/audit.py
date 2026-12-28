@@ -3,6 +3,7 @@
 # ============================================================================
 
 from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
@@ -22,11 +23,11 @@ def list_audit_logs(
     request: Request,
     table_name: str = None,
     action: str = None,
-    record_id: int = None,
+    record_id: Annotated[int | None, Query(ge=-(2**63), le=2**63 - 1)] = None,
     start_date: date = None,
     end_date: date = None,
-    limit: int = Query(default=100, le=500),
-    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     db: Session = Depends(get_db),
 ):
     q = db.query(AuditLog)
@@ -38,7 +39,7 @@ def list_audit_logs(
         q = q.filter(AuditLog.table_name == table_name)
     if action:
         q = q.filter(AuditLog.action == action)
-    if record_id:
+    if record_id is not None:
         q = q.filter(AuditLog.record_id == record_id)
     if start_date:
         q = q.filter(sqlfunc.date(AuditLog.timestamp) >= start_date)
@@ -50,7 +51,9 @@ def list_audit_logs(
 
     return [
         redact_row(row)
-        for row in q.order_by(AuditLog.timestamp.desc()).offset(offset).limit(limit)
+        for row in q.order_by(AuditLog.timestamp.desc(), AuditLog.id.desc())
+        .offset(offset)
+        .limit(limit)
     ]
 
 

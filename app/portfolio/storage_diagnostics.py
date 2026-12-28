@@ -31,6 +31,24 @@ TEXT_COLUMNS = {
 }
 
 
+def _footprints(connection):
+    try:
+        return connection.exec_driver_sql(
+            "SELECT name, pageno AS pages, pgsize AS allocated_bytes, "
+            "payload AS payload_bytes, unused AS unused_bytes "
+            "FROM dbstat WHERE aggregate=1 ORDER BY allocated_bytes DESC, name"
+        )
+    except OperationalError as exc:
+        if "no such column: aggregate" not in str(exc):
+            raise
+        # Older dbstat builds expose individual pages only.
+        return connection.exec_driver_sql(
+            "SELECT name, count(*) AS pages, sum(pgsize) AS allocated_bytes, "
+            "sum(payload) AS payload_bytes, sum(unused) AS unused_bytes "
+            "FROM dbstat GROUP BY name ORDER BY allocated_bytes DESC, name"
+        )
+
+
 def storage_diagnostics(db, projection="full"):
     if projection not in {"full", "compact"}:
         fail("projection", "Choose compact or full storage diagnostics")
@@ -43,12 +61,16 @@ def storage_diagnostics(db, projection="full"):
             name: connection.exec_driver_sql("PRAGMA " + name).scalar_one()
             for name in ("page_size", "page_count", "freelist_count", "journal_mode")
         }
-        schema = {
-            row.name: {"kind": row.type, "table": row.tbl_name}
-            for row in connection.exec_driver_sql(
-                "SELECT name, type, tbl_name FROM sqlite_schema WHERE type IN ('table', 'index')"
-            )
-        }
+        schema = (
+            {
+                row.name: {"kind": row.type, "table": row.tbl_name}
+                for row in connection.exec_driver_sql(
+                    "SELECT name, type, tbl_name FROM sqlite_schema WHERE type IN ('table', 'index')"
+                )
+            }
+            if projection == "full"
+            else {}
+        )
         footprints = None
         try:
             footprints = [
@@ -60,15 +82,7 @@ def storage_diagnostics(db, projection="full"):
                     "payload_bytes": row.payload_bytes,
                     "unused_bytes": row.unused_bytes,
                 }
-                for row in (
-                    connection.exec_driver_sql(
-                        "SELECT name, count(*) AS pages, sum(pgsize) AS allocated_bytes, "
-                        "sum(payload) AS payload_bytes, sum(unused) AS unused_bytes "
-                        "FROM dbstat GROUP BY name ORDER BY allocated_bytes DESC, name"
-                    )
-                    if projection == "full"
-                    else []
-                )
+                for row in (_footprints(connection) if projection == "full" else [])
             ]
         except OperationalError as exc:
             if "no such table: dbstat" not in str(exc):
@@ -157,5 +171,6 @@ def storage_diagnostics(db, projection="full"):
                 "automatic_deletion": False,
                 "audit_history": "Retain events, requests, proposals, source identities and correction lineage",
                 "maintenance": "This read performs no checkpoint, vacuum, deletion or journal-mode change",
+                "compact_copy": "A local operator can use --company-file FILE --compact-company-copy NEW_FILE.db to create a separate verified snapshot. The source stays in place.",
             },
         }

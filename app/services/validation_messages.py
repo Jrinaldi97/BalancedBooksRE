@@ -11,7 +11,10 @@
 # type/loc/msg see exactly what they saw before.
 # ============================================================================
 
+import math
 import re
+
+from fastapi.encoders import jsonable_encoder
 
 # Words that read as letters, not as a word, in a field label.
 _ACRONYMS = {
@@ -110,9 +113,12 @@ def _sentence(text: str) -> str:
 
 def _number(v) -> str:
     """ctx limits arrive as numbers or strings; print 0 not 0.0."""
+    # Never round a 64-bit record limit through an IEEE-754 float.
+    if isinstance(v, int) or (isinstance(v, str) and v.lstrip("+-").isdigit()):
+        return str(v)
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(v)
     return str(int(f)) if f.is_integer() else str(v)
 
@@ -232,3 +238,49 @@ def with_messages(errors: list, wording=None) -> list:
             message = str(error.get("msg") or "")
         out.append({**error, "message": message})
     return out
+
+
+def _json_safe(value):
+    """Keep validation diagnostics JSON-safe even for non-finite numbers."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _validation_diagnostic(error):
+    """Drop raw inputs and validator exceptions before any JSON encoding."""
+    diagnostic = {k: error[k] for k in ("type", "loc", "msg") if k in error}
+    context = error.get("ctx") or {}
+    bounds = {
+        k: context[k]
+        for k in (
+            "ge",
+            "gt",
+            "le",
+            "lt",
+            "min_length",
+            "max_length",
+            "max_digits",
+            "decimal_places",
+            "expected",
+            "multiple_of",
+        )
+        if k in context
+    }
+    if bounds:
+        diagnostic["ctx"] = bounds
+    # Pydantic embeds the supplied discriminator value in this message.
+    if diagnostic.get("type") == "union_tag_invalid":
+        diagnostic["msg"] = "Select a supported record type."
+    elif diagnostic.get("type") == "finite_number":
+        diagnostic["msg"] = "Enter a finite number. NaN and Infinity are invalid."
+    return diagnostic
+
+
+def validation_diagnostics(errors):
+    """Use the same safe 422 contract for HTTP and in-command validation."""
+    return _json_safe(jsonable_encoder([_validation_diagnostic(e) for e in errors]))

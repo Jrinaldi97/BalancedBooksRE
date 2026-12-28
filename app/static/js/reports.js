@@ -291,7 +291,7 @@ const ReportsPage = {
         App.addressShown();
     },
 
-    async render() {
+    async _savedMarkup() {
         // Fetch saved reports separately so the page still renders if the
         // call fails (network blip, table missing, etc.).
         let savedHtml = '';
@@ -329,12 +329,39 @@ const ReportsPage = {
                         </table></div>
                     </div>`;
             }
-        } catch (e) { /* render anyway */ }
+        } catch (e) { return null; }
+        return savedHtml;
+    },
 
+    async _refreshSaved() {
+        // Navigating to the same URL tears down the active report, then
+        // opens it again after a fetch. Escape during that gap can be lost.
+        const area = $('#saved-reports-region');
+        if (!area) return;
+        const request = Symbol();
+        area._savedRequest = request;
+        const html = await ReportsPage._savedMarkup();
+        if (!area.isConnected || area._savedRequest !== request) return;
+        if (html === null) {
+            toast('Could not refresh Saved Reports. Reopen the Report Center to refresh the list.', 'error');
+            return;
+        }
+        const filter = area.querySelector('#saved-reports-filter');
+        const query = filter && filter.value;
+        area.innerHTML = html;
+        const nextFilter = area.querySelector('#saved-reports-filter');
+        if (query && nextFilter) {
+            nextFilter.value = query;
+            ReportsPage.filterSaved(query);
+        }
+    },
+
+    async render() {
+        const savedHtml = await ReportsPage._savedMarkup();
         const card = ReportsPage._card;
         return `
             <div class="page-header"><h2>Reports</h2></div>
-            ${savedHtml}
+            <div id="saved-reports-region">${savedHtml || ''}</div>
             <div class="card-grid">
                 ${Terms.isNonprofit() ? ReportsPage._nonprofitCards() : card('profit-loss', T('Profit & Loss'), Terms.text('Income vs expenses for a period'))}
                 ${card('profit-loss-by-class', T('P&L by Class'), Terms.text('Income vs expenses split by class'))}
@@ -474,8 +501,7 @@ const ReportsPage = {
                 parameters: params || {},
             });
             toast(`Saved as "${name.trim()}" — it is listed under Saved Reports at the top of the Report Center`);
-            // Refresh the page so the new one shows in the Saved section
-            App.navigate(location.hash);
+            await ReportsPage._refreshSaved();
         } catch (err) { toast(err.message || 'Save failed', 'error'); }
     },
 
@@ -484,7 +510,7 @@ const ReportsPage = {
         try {
             await API.del(`/saved-reports/${id}`);
             toast('Deleted');
-            App.navigate(location.hash);
+            await ReportsPage._refreshSaved();
         } catch (err) { toast(err.message || 'Delete failed', 'error'); }
     },
 
@@ -571,15 +597,17 @@ const ReportsPage = {
                 <span id="drill-position" class="grid-live" role="status" aria-live="polite" style="font-size:11px; color:var(--text-muted);"></span>
             </div>`;
 
-        await ReportsPage.openPeriodModal(title(accountName, className), 'this_year_to_date', async (_period, range) => {
-            const q = new URLSearchParams({ account_id: params.account_id, start_date: range.start, end_date: range.end });
-            if (params.class_id) q.set('class_id', params.class_id);
-            if (params.job_id !== undefined && params.job_id !== null && params.job_id !== '') q.set('job_id', params.job_id);
+        await ReportsPage.openPeriodModal(title(accountName, className), 'this_year_to_date', async (_period, range, filters, isCurrent) => {
+            const q = new URLSearchParams({ account_id: filters.account_id, start_date: range.start, end_date: range.end });
+            if (filters.class_id) q.set('class_id', filters.class_id);
+            if (filters.job_id !== undefined && filters.job_id !== null && filters.job_id !== '') q.set('job_id', filters.job_id);
             // The report's account list first (kept per dates and class, so
             // once), then the transactions: the one request a watcher of
             // this view sees last is the view's own.
-            const accounts = await ReportsPage._drillAccounts(back, range, params.class_id);
+            const accounts = await ReportsPage._drillAccounts(back, range, filters.class_id, isCurrent);
+            if (!isCurrent()) return;
             const data = await API.get(`/reports/account-transactions?${q.toString()}`);
+            if (!isCurrent()) return;
             if (jobOn && !jobName) jobName = data.job_name;
             $('#modal-title').textContent = title(data.account.name, data.class_name);
             // Rebuilt from the address, the class's name arrives now
@@ -591,7 +619,7 @@ const ReportsPage = {
                 const btn = $('#modal-body [data-back-to="classes"]');
                 if (btn) btn.textContent = `Back to ${data.class_name}`;
             }
-            await ReportsPage._fillDrillToolbar(data, accounts);
+            await ReportsPage._fillDrillToolbar(data, accounts, isCurrent);
 
             // Every field the register sends: payee, the cleared mark (✓
             // cleared, R reconciled), a void struck through and badged; a
@@ -660,7 +688,7 @@ const ReportsPage = {
     // came from no report (a vendor's page, a saved report). Kept for the
     // same key so a render asks once.
     _drillList: null,
-    async _drillAccounts(from, range, classId) {
+    async _drillAccounts(from, range, classId, isCurrent) {
         const key = `${from}|${range.start}|${range.end}|${classId || ''}`;
         if (ReportsPage._drillList && ReportsPage._drillList.key === key) return ReportsPage._drillList.list;
         const dates = `start_date=${range.start}&end_date=${range.end}`;
@@ -693,7 +721,7 @@ const ReportsPage = {
                     list = d.map(a => ({ id: a.id, label: `${a.account_number ? a.account_number + ' - ' : ''}${a.name}` }));
             }
         } catch (e) { list = []; }
-        ReportsPage._drillList = { key, list };
+        if (isCurrent()) ReportsPage._drillList = { key, list };
         return list;
     },
 
@@ -705,7 +733,7 @@ const ReportsPage = {
     // reader hears where Next landed, as it hears the grid's "Column n of
     // m" (macOS gate NEW-39): the title changes with it but is not live.
     _classList: null,
-    async _fillDrillToolbar(data, accounts) {
+    async _fillDrillToolbar(data, accounts, isCurrent) {
         const acct = $('#drill-account');
         const cls = $('#drill-class');
         if (!acct || !cls) return;
@@ -723,7 +751,9 @@ const ReportsPage = {
         else if (focused === prev && prev.disabled && next && !next.disabled) focusFor(next, _byKeyboard());
         if (pos) pos.textContent = list.length > 1 && i >= 0 ? `${i + 1} of ${list.length}: ${list[i].label}` : '';
         if (!ReportsPage._classList) {
-            try { ReportsPage._classList = await API.get('/classes?include_archived=true'); } catch (e) { ReportsPage._classList = []; }
+            const loaded = await API.get('/classes?include_archived=true').catch(() => []);
+            if (!isCurrent()) return;
+            ReportsPage._classList = loaded;
         }
         const classes = ReportsPage._classList.slice();
         if (data.class_id && !classes.some(c => c.id === data.class_id)) classes.push({ id: data.class_id, name: data.class_name });
@@ -875,7 +905,8 @@ const ReportsPage = {
         // opts.toolbar (html) — controls drawn once, beside the period
         // select, that stay as the report redraws (a class picker, Prev /
         // Next, a column chooser); the report's own body is redrawn by
-        // loadContent(period, range, params) on every change.
+        // loadContent(period, range, params, isCurrent) on every change.
+        // Each call gets its own snapshot of the top-level filter values.
         // opts.actions (html) — buttons ahead of Save and Close (a
         // "Back to …"). opts.wide — the wide dialog (openModal's), for a
         // grid with a column per class or job.
@@ -947,8 +978,11 @@ const ReportsPage = {
         // false leaves the row alone altogether — a view the server has
         // already filtered to the customer has no one row to pick out.
         let first = true;
+        let latest = 0;
+        const isOpen = () => content.isConnected && !content.closest('#modal-overlay.hidden');
 
         const render = async () => {
+            if (!isOpen()) return;
             ReportsPage.toggleCustomRange();
             const custom = select.value === 'custom';
             if (!useAsOfOnly && custom) {
@@ -959,30 +993,39 @@ const ReportsPage = {
                     if (lastRange) return;  // the report on it is already showing
                 }
             }
+            // A date or filter change can finish before an earlier request.
+            // Loaders that update controls outside the body also check this
+            // guard before changing the title, toolbar or keyboard navigation.
+            const request = ++latest;
+            const isCurrent = () => request === latest && isOpen();
             content.innerHTML = `<div style="font-size:11px; color:var(--gray-500);">Loading report...</div>`;
             try {
+                let range;
                 if (useAsOfOnly) {
                     const asOfDate = ReportsPage.getAsOfDate(select.value, endInput.value || todayISO());
                     // the box shows the date the report runs on (NEW-24)
                     if (custom && endInput.value !== asOfDate) endInput.value = asOfDate;
                     currentParams = { period: select.value, as_of_date: asOfDate };
-                    if (view) ReportsPage.setAddress(view, { ...params(), ...currentParams });
-                    content.innerHTML = await loadContent(select.value, { as_of_date: asOfDate }, params());
+                    range = { as_of_date: asOfDate };
                 } else {
-                    const range = ReportsPage.getDateRange(select.value, startInput.value, endInput.value);
+                    range = ReportsPage.getDateRange(select.value, startInput.value, endInput.value);
                     // the boxes show the dates the report runs on: a date the
                     // address had that the box refused is replaced by the
                     // one used, not left blank (NEW-24)
                     if (custom) { startInput.value = range.start; endInput.value = range.end; }
                     lastRange = range;
                     currentParams = { period: select.value, start_date: range.start, end_date: range.end };
-                    if (view) ReportsPage.setAddress(view, { ...params(), ...currentParams });
-                    content.innerHTML = await loadContent(select.value, range, params());
                 }
+                const filters = { ...params() };
+                if (view) ReportsPage.setAddress(view, { ...filters, ...currentParams });
+                const html = await loadContent(select.value, range, filters, isCurrent);
+                if (!isCurrent()) return;
+                content.innerHTML = html;
                 const restored = ReportsPage._refocusRow(content);
                 if (opts.spotlight !== false) ReportsPage._spotlight(content, params(), first && !restored);
                 if (typeof opts.afterRender === 'function') opts.afterRender(content, first);
             } catch (err) {
+                if (!isCurrent()) return;
                 content.innerHTML = `<div class="empty-state"><p>${escapeHtml(err.message)}</p></div>`;
             }
             first = false;
@@ -1164,17 +1207,18 @@ const ReportsPage = {
             class_id: /^\d+$/.test(p.class_id || '') ? p.class_id : '',
         };
         ReportsPage._glLists = null;
-        await ReportsPage.openPeriodModal("General Ledger", "this_year_to_date", async (_period, range) => {
+        await ReportsPage.openPeriodModal("General Ledger", "this_year_to_date", async (_period, range, f, isCurrent) => {
             if (!ReportsPage._glLists) {
                 const [accounts, classes] = await Promise.all([
                     API.get('/accounts').catch(() => []),
                     API.get('/classes?include_archived=true').catch(() => []),
                 ]);
+                if (!isCurrent()) return;
                 ReportsPage._glLists = { accounts, classes };
             }
-            const f = ReportsPage._gl;
             const qs = `start_date=${range.start}&end_date=${range.end}${f.account_id ? `&account_id=${f.account_id}` : ''}${f.class_id ? `&class_id=${f.class_id}` : ''}`;
             const data = await API.get(`/reports/general-ledger?${qs}`);
+            if (!isCurrent()) return;
             const { accounts, classes } = ReportsPage._glLists;
             const acctOpts = accounts.map(a => `<option value="${a.id}"${String(a.id) === f.account_id ? ' selected' : ''}>${escapeHtml(a.account_number || '')} ${escapeHtml(a.name)}${a.is_active === false ? ' (inactive)' : ''}</option>`).join('');
             const classOpts = classes.map(c => `<option value="${c.id}"${String(c.id) === f.class_id ? ' selected' : ''}>${escapeHtml(c.name)}${c.is_archived ? ' (archived)' : ''}</option>`).join('');
@@ -1938,9 +1982,10 @@ ReportsPage.profitLossByClass = async function (prefill) {
         kind: 'class', key: 'class_ids', noun: T('class'), nouns: T('classes'), Nouns: T('Classes'), inactiveWord: 'archived',
         items: classes.map(c => ({ id: c.id, name: c.name, inactive: !!c.is_archived })), params,
     });
-    await ReportsPage.openPeriodModal(T("P&L by Class"), "this_year_to_date", async (period, range, p) => {
+    await ReportsPage.openPeriodModal(T("P&L by Class"), "this_year_to_date", async (period, range, p, isCurrent) => {
         const qs = `start_date=${range.start}&end_date=${range.end}${ReportsPage._columnQs(p, 'class_ids')}`;
         const data = await API.get(`/reports/profit-loss-by-class?${qs}`);
+        if (!isCurrent()) return;
         const columns = data.classes;
         if (!columns.length) {
             return ReportsPage._emptyGrid(data, 'class_ids', T('class'), T('classes'));
@@ -1991,9 +2036,10 @@ ReportsPage.profitLossByJob = async function (prefill) {
         kind: 'job', key: 'job_ids', noun: T('job'), nouns: T('jobs'), Nouns: T('Jobs'), inactiveWord: 'inactive',
         items, params,
     });
-    await ReportsPage.openPeriodModal(`${T('P&L')} by ${T('Job')}`, "this_year_to_date", async (period, range, p) => {
+    await ReportsPage.openPeriodModal(`${T('P&L')} by ${T('Job')}`, "this_year_to_date", async (period, range, p, isCurrent) => {
         const qs = `start_date=${range.start}&end_date=${range.end}${ReportsPage._columnQs(p, 'job_ids')}`;
         const data = await API.get(`/reports/profit-loss-by-job?${qs}`);
+        if (!isCurrent()) return;
         const columns = data.jobs;
         if (!columns.length) {
             return ReportsPage._emptyGrid(data, 'job_ids', T('job'), T('jobs'));
@@ -2069,10 +2115,11 @@ ReportsPage.profitLossOfClass = async function (classId, className, prefill, fro
             </span>
         </div>`;
     const params = { class_id: classId, from: back || undefined };
-    await ReportsPage.openPeriodModal(`${T('Profit & Loss')} — ${className || T('Class')}`, "this_year_to_date", async (period, range, p) => {
+    await ReportsPage.openPeriodModal(`${T('Profit & Loss')} — ${className || T('Class')}`, "this_year_to_date", async (period, range, p, isCurrent) => {
         const id = parseInt(p.class_id, 10) || classId;
         const qs = `start_date=${range.start}&end_date=${range.end}&class_id=${id}`;
         const data = await API.get(`/reports/profit-loss?${qs}`);
+        if (!isCurrent()) return;
         $('#modal-title').textContent = `${T('Profit & Loss')} — ${data.class_name}`;
         const pick = $('#class-pl-pick');
         if (pick && pick.value !== String(id)) { pick.value = String(id); if (pick._cbx) pick._cbx.sync(); }
@@ -2080,8 +2127,12 @@ ReportsPage.profitLossOfClass = async function (classId, className, prefill, fro
         if (walkKey !== gridKey) {
             try {
                 const g = await API.get(`/reports/profit-loss-by-class?start_date=${range.start}&end_date=${range.end}`);
+                if (!isCurrent()) return;
                 walk = (g.classes || []).map(c => ({ id: c.class_id !== undefined ? c.class_id : c.id, name: c.class_name || c.name }));
-            } catch (e) { walk = []; }
+            } catch (e) {
+                if (!isCurrent()) return;
+                walk = [];
+            }
             walkKey = gridKey;
         }
         ReportsPage._classWalk = walk.length ? walk.map(c => c.id) : null;

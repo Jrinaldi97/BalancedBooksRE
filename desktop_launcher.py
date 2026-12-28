@@ -153,12 +153,20 @@ def _bootstrap_frozen_runtime() -> None:
 
 def _bootstrap_frozen_macos_runtime() -> None:
     """Point WeasyPrint at the bundled dylibs and system font directories."""
-    frameworks_dir = Path(sys.executable).parent.parent / "Frameworks"
+    contents_dir = Path(sys.executable).parent.parent
+    frameworks_dir = contents_dir / "Frameworks"
     fallback = os.environ.get("DYLD_FALLBACK_LIBRARY_PATH", "")
     fallback_parts = [str(frameworks_dir)]
     if fallback:
         fallback_parts.append(fallback)
     os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(fallback_parts)
+
+    # The BBRE bundle ships a read-only system-font configuration. A
+    # headless listener uses it too, even with no desktop window open.
+    bundled_fonts = contents_dir / "Resources/packaging/macos/bbre-fonts.conf"
+    if bundled_fonts.is_file():
+        os.environ["FONTCONFIG_FILE"] = str(bundled_fonts)
+        return
 
     # Homebrew's fontconfig file points back into /opt/homebrew. A signed app
     # must remain self-contained, so give the bundled library a tiny per-user

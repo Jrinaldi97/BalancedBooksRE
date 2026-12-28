@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -86,7 +87,12 @@ def _startup_lock(data_dir):
         0o600,
     )
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
             raise RuntimeError("Native setup lock must be a regular file")
         os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -120,13 +126,47 @@ def _atomic_create(path, contents):
 
 
 def _private_text(path):
-    if path.is_symlink() or not path.is_file():
-        raise RuntimeError("Native settings and credential files must be regular files")
-    os.chmod(path, 0o600)
-    return path.read_text(encoding="utf-8")
+    from app.portfolio.private_files import private_text
+
+    try:
+        return private_text(
+            path,
+            limit=1024 * 1024 if path.name == "settings.env" else 4096,
+            tighten=True,
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            "Cannot read the private native settings or credential file"
+        ) from exc
+
+
+@contextmanager
+def _private_log(path, *, append=False):
+    """Keep diagnostic files private even under a permissive process umask."""
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
+            raise RuntimeError("A native log must be a private regular file")
+        os.fchmod(fd, 0o600)
+        if not append:
+            os.ftruncate(fd, 0)
+        with os.fdopen(fd, "a", encoding="utf-8", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
 
 
 def _ensure_settings(env):
+    from io import StringIO
     from dotenv import dotenv_values
 
     if not env.exists():
@@ -138,8 +178,7 @@ def _ensure_settings(env):
             + secrets.token_hex(32)
             + "\n",
         )
-    _private_text(env)
-    settings = dotenv_values(env)
+    settings = dotenv_values(stream=StringIO(_private_text(env)))
     if not all(
         settings.get(key) for key in ("PAYROLL_ENCRYPTION_SECRET", "SESSION_SECRET_KEY")
     ):
@@ -149,6 +188,8 @@ def _ensure_settings(env):
 
 
 def _prepare_locked(data_dir, filename):
+    from app import __version__
+
     env = data_dir / "settings.env"
     _ensure_settings(env)
     database, token_path, _ = company_paths(data_dir, filename)
@@ -162,7 +203,7 @@ def _prepare_locked(data_dir, filename):
         SLOWBOOKS_DESKTOP="1",
         # Upstream installers cannot open the BBRE portfolio schema.
         SLOWBOOKS_UPDATE_CHECK="0",
-        APP_VERSION="2.34.0",
+        APP_VERSION=__version__,
     )
     from dotenv import load_dotenv
 
@@ -326,29 +367,45 @@ def _instance_tag(token_path, instance):
     ).hexdigest()
 
 
+def _listener_proof(secret, tag, challenge):
+    """Keyed proof of this startup, bound to the book, build and fresh nonce."""
+    return hmac.digest(
+        secret, f"BBRE-native-v1:{tag}:{challenge}".encode("ascii"), "sha256"
+    ).hex()
+
+
 def _verify_listener(connection, token_path):
     from app import __version__
+    from app.portfolio.private_files import private_text
 
-    connection.request("GET", "/health")
+    challenge = secrets.token_hex(32)
+    connection.request("GET", "/health", headers={"X-BBRE-Challenge": challenge})
     response = connection.getresponse()
     if response.status == 200:
-        health = json.loads(response.read(1025))
-        if isinstance(health, dict) and health.get("version") == __version__:
-            instance = health.get("native_listener")
+        data = response.read(1025)
+        health = json.loads(data) if len(data) <= 1024 else None
+        if (
+            isinstance(health, dict)
+            and health.get("status") == "ok"
+            and health.get("version") == __version__
+            and isinstance(health.get("native_listener"), str)
+            and re.fullmatch("[0-9a-f]{32}", health["native_listener"])
+            and isinstance(health.get("native_proof"), str)
+            and re.fullmatch("[0-9a-f]{64}", health["native_proof"])
+            and connection.sock is not None
+        ):
             receipt = _receipt(token_path, connection.port)
-            if (
-                isinstance(instance, str)
-                and re.fullmatch("[0-9a-f]{32}", instance)
-                and receipt.is_file()
-                and not receipt.is_symlink()
-                and receipt.stat().st_size == 64
-                and receipt.read_text() == _instance_tag(token_path, instance)
-                and connection.sock is not None
-            ):
-                # A peer closing after the probe must never cause a new,
-                # unchecked connection to be opened for the actual request.
-                connection.auto_open = False
-                return
+            try:
+                marker = private_text(receipt, limit=64)
+            except ValueError:
+                marker = ""
+            if re.fullmatch("[0-9a-f]{64}", marker):
+                tag = _instance_tag(token_path, health["native_listener"])
+                expected = _listener_proof(bytes.fromhex(marker), tag, challenge)
+                if hmac.compare_digest(health["native_proof"], expected):
+                    # Pin the same verified socket for the authenticated request.
+                    connection.auto_open = False
+                    return
     raise RuntimeError(
         "The local port belongs to a different company or build. Reconnect BalancedBooksRE."
     )
@@ -377,7 +434,7 @@ def matching_server(port, token_path):
         _verify_listener(connection, token_path)
         connection.request(
             "GET",
-            "/api/portfolio/context?projection=compact",
+            "/api/portfolio/context?projection=identity",
             headers={"Authorization": "Bearer " + _private_text(token_path).strip()},
         )
         response = connection.getresponse()
@@ -434,7 +491,14 @@ class NativeListener:
             from app.main import app
 
             instance = secrets.token_hex(16)
+            # A separate, short-lived key per listener. No API token, local
+            # path or stable secret is needed on the public health endpoint.
+            proof_key = secrets.token_bytes(32)
+            tag = _instance_tag(self.credential, instance)
             app.state.native_listener = instance
+            app.state.native_proof = lambda nonce: _listener_proof(
+                proof_key, tag, nonce
+            )
             self.server = uvicorn.Server(
                 uvicorn.Config(
                     app,
@@ -455,9 +519,7 @@ class NativeListener:
                     if self.server.started:
                         marker = _receipt(self.credential, self.port)
                         temporary = marker.with_name(".listener-" + instance)
-                        _atomic_create(
-                            temporary, _instance_tag(self.credential, instance)
-                        )
+                        _atomic_create(temporary, proof_key.hex())
                         try:
                             temporary.replace(marker)
                         finally:
@@ -477,12 +539,21 @@ class NativeListener:
         self._current()
         if connection.host != "127.0.0.1" or connection.port != self.port:
             raise RuntimeError("Unexpected local service address")
+        # Readiness is a small local probe, independent of multi-minute
+        # accounting reads. Restore the tool timeout on the *same* socket.
+        timeout = getattr(connection, "timeout", None)
+        if isinstance(timeout, (int, float)):
+            connection.timeout = min(timeout, 5)
         try:
             _verify_listener(connection, self.credential)
         except (ConnectionError, http.client.HTTPException, RuntimeError, ValueError):
             connection.close()
             self.ensure()
             _verify_listener(connection, self.credential)
+        self._current()
+        if isinstance(timeout, (int, float)):
+            connection.timeout = timeout
+            connection.sock.settimeout(timeout)
 
     def close(self):
         with self.lock:
@@ -530,7 +601,7 @@ class _DesktopServices:
             str(port),
             "--no-window",
         ]
-        with (self.data_dir / "company-server.log").open("a") as log:
+        with _private_log(self.data_dir / "company-server.log", append=True) as log:
             child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         self.children[filename] = child
         return child
@@ -576,9 +647,13 @@ class _DesktopServices:
                         "The company could not open. See company-server.log."
                     )
             marker = self.data_dir / "active-company.json"
-            pending = marker.with_suffix(".tmp")
-            pending.write_text(json.dumps({"file": filename}))
-            pending.replace(marker)
+            pending = marker.with_name(".selection-" + secrets.token_hex(16))
+            _atomic_create(pending, json.dumps({"file": filename}))
+            try:
+                pending.replace(marker)
+                _sync_directory(marker.parent)
+            finally:
+                pending.unlink(missing_ok=True)
             self.active = filename
             return {"success": True, "url": f"http://127.0.0.1:{port}"}
 
@@ -675,7 +750,38 @@ def main():
         help="Manage an encrypted US tax ID in a private terminal",
     )
     parser.add_argument("--payee-id", type=int)
+    parser.add_argument(
+        "--compact-company-copy",
+        type=Path,
+        metavar="NEW_FILE.db",
+        help="Save a verified compact copy of --company-file without replacing the source",
+    )
     args = parser.parse_args()
+    if args.compact_company_copy is not None:
+        if (
+            not args.company_file
+            or args.mcp
+            or args.no_window
+            or args.export_reviews
+            or args.preview_bank_file
+            or args.payee_tax_id
+        ):
+            parser.error("Use --compact-company-copy separately with --company-file")
+        import sqlite3
+        from app.portfolio.compact_copy import compact_copy
+
+        try:
+            source, _, _ = company_paths(args.data_dir.resolve(), args.company_file)
+            print(
+                json.dumps(compact_copy(source, args.compact_company_copy.absolute()))
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            parser.exit(
+                2,
+                f"Could not verify a compact copy ({type(exc).__name__}). "
+                "Check file selection, available space and company integrity. The source was not replaced.\n",
+            )
+        return 0
     if args.payee_tax_id and (
         args.mcp
         or args.no_window
@@ -736,6 +842,11 @@ def main():
         return 0
     args.port = args.port or default_port
     os.environ["SLOWBOOKS_DATA_DIR"] = str(args.data_dir)
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        # Install the bundle's reporting configuration before the HTTP
+        # listener starts, including when a stdio client owns the service.
+        import desktop_launcher  # noqa: F401
+
     listener = NativeListener(args.data_dir, filename, args.port)
     listener.ensure()
     if args.mcp:
@@ -768,9 +879,37 @@ def main():
         finally:
             listener.close()
         return 0
-    import webview
-    import desktop_launcher as desktop
+    try:
+        import webview
+        import desktop_launcher as desktop
 
+        # The picker hooks close over this window's private export paths.
+        # Restore them even if creating the window or starting Cocoa fails.
+        hooks = {
+            key: getattr(desktop, key)
+            for key in (
+                "get_data_dir",
+                "_save_report",
+                "_saved_document_roots",
+                "PICKER_HTML",
+            )
+        }
+        missing = object()
+        downloads = webview.settings.get("ALLOW_DOWNLOADS", missing)
+        try:
+            return _open_desktop(args, listener, desktop, webview)
+        finally:
+            for key, value in hooks.items():
+                setattr(desktop, key, value)
+            if downloads is missing:
+                webview.settings.pop("ALLOW_DOWNLOADS", None)
+            else:
+                webview.settings["ALLOW_DOWNLOADS"] = downloads
+    finally:
+        listener.close()
+
+
+def _open_desktop(args, listener, desktop, webview):
     desktop.get_data_dir = lambda: args.data_dir.resolve()
     desktop._save_report = lambda name, data, folder="Reports": (
         desktop._write_unique(args.data_dir / "Exports" / folder, name, data),
@@ -825,14 +964,13 @@ def main():
     try:
         webview.start(private_mode=False, storage_path=str(args.data_dir / "webview"))
     finally:
-        try:
-            services.close()
-        finally:
-            listener.close()
+        services.close()
     return 0
 
 
 if __name__ == "__main__":
+    # Set before opening any database, sidecar or web service thread.
+    os.umask(0o077)
     try:
         raise SystemExit(main())
     except Exception:
@@ -847,6 +985,10 @@ if __name__ == "__main__":
             )
             / "startup-error.log"
         )
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(traceback.format_exc())
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with _private_log(log) as stream:
+                stream.write(traceback.format_exc())
+        except (OSError, RuntimeError):
+            pass  # Preserve the original startup error if logging fails.
         raise

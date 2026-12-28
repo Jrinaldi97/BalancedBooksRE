@@ -151,7 +151,10 @@ def test_desktop_survives_original_and_switched_mcp_exit(tmp_path, monkeypatch):
         other, other_key, other_receipt = owner(name, other_port)
         files = [original_key, other_key, tmp_path / "settings.env"]
         before = [f.read_bytes() for f in files]
+        original_folder = desktop.get_data_dir
         assert native.main() == 0
+        assert desktop.get_data_dir is original_folder
+        assert sys.modules["webview"].settings == {}
         assert [f.read_bytes() for f in files] == before
         assert not native._listener_present(port, original_key)
         assert not native._listener_present(other_port, other_key)
@@ -159,6 +162,52 @@ def test_desktop_survives_original_and_switched_mcp_exit(tmp_path, monkeypatch):
         for proc in owners:
             proc.stdin.close()
             desktop.stop_server(proc)
+
+
+@pytest.mark.parametrize("stage", ["create", "start"])
+def test_failed_window_releases_listener_and_restores_export_paths(
+    tmp_path, monkeypatch, stage
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SLOWBOOKS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["BBRE", "--data-dir", str(tmp_path)])
+    events = []
+    listener = native.NativeListener(tmp_path, "portfolio.db", 3188)
+    monkeypatch.setattr(listener, "ensure", lambda: events.append("ready"))
+    monkeypatch.setattr(listener, "close", lambda: events.append("closed"))
+    monkeypatch.setattr(native, "NativeListener", lambda *_: listener)
+    original = {
+        key: getattr(desktop, key)
+        for key in (
+            "get_data_dir",
+            "_save_report",
+            "_saved_document_roots",
+            "PICKER_HTML",
+        )
+    }
+    settings = {"ALLOW_DOWNLOADS": False}
+
+    def open_window(*args, **kwargs):
+        assert settings["ALLOW_DOWNLOADS"] is True
+        assert desktop.get_data_dir() == tmp_path.resolve()
+        if stage == "create":
+            raise RuntimeError("window unavailable")
+        return object()
+
+    def start(**kwargs):
+        raise RuntimeError("window unavailable")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "webview",
+        SimpleNamespace(settings=settings, create_window=open_window, start=start),
+    )
+    with pytest.raises(RuntimeError, match="window unavailable"):
+        native.main()
+    assert events == ["ready", "closed"]
+    assert settings == {"ALLOW_DOWNLOADS": False}
+    for key, value in original.items():
+        assert getattr(desktop, key) is value
 
 
 def test_watch_only_checks_active_book_and_cannot_recreate_files(tmp_path, monkeypatch):

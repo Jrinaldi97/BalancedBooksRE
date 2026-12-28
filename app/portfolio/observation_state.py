@@ -6,6 +6,7 @@ from sqlalchemy import or_, func, literal_column, true, select, union_all
 from app.portfolio import models as m
 from app.portfolio.allocations import DIMENSIONS
 from app.portfolio.prefunding import ancestry, revisions
+from app.portfolio.schemas import MAX_ID
 from app.portfolio.service import get, values, digest
 from app.portfolio.reports import read_snapshot
 from app.portfolio.ledger_snapshot import LedgerSnapshot
@@ -23,12 +24,22 @@ def observation_state(db, observation_id, through=None):
 
 def observation_states(db, observation_ids, through=None):
     """Exact per-observation packets sharing one ephemeral database read snapshot."""
+    return [state for state, _ in observation_packets(db, observation_ids, through)]
+
+
+def observation_packets(db, observation_ids, through=None):
+    """Yield each state and the exact ledger rows used for its digest.
+
+    Family pages and workbooks already need those rows. Reuse them within
+    this snapshot instead of rebuilding a second ledger for every transaction.
+    Neither projection is embedded in the state returned to the client.
+    """
     from app.portfolio.service import fail
 
     if (
         not 1 <= len(observation_ids) <= 200
+        or any(type(i) is not int or not 1 <= i <= MAX_ID for i in observation_ids)
         or len(set(observation_ids)) != len(observation_ids)
-        or any(type(i) is not int or i <= 0 for i in observation_ids)
     ):
         fail("observation_ids", "Choose 1 to 200 unique positive observation IDs")
     read_snapshot(db)
@@ -134,20 +145,39 @@ def observation_states(db, observation_ids, through=None):
         .order_by(m.ReviewItem.id)
     ):
         reviews[review.observation_id].append(values(review))
-    sources = list(
-        db.query(m.BankObservation, m.AccountScope)
+    # A shared event can have several original sources. Index by event once
+    # instead of rescanning every source for every requested observation.
+    sources = defaultdict(list)
+    for oid, event_id, account_id, day, amount, role in (
+        db.query(
+            m.BankObservation.id,
+            m.BankObservation.event_id,
+            m.BankObservation.account_id,
+            m.BankObservation.date,
+            m.BankObservation.amount_cents,
+            m.AccountScope.role,
+        )
         .join(m.AccountScope, m.AccountScope.account_id == m.BankObservation.account_id)
         .filter(m.BankObservation.event_id.in_(active_union))
-        .order_by(m.BankObservation.id)
-    )
-    entities = {
-        scope.account_id: scope.entity_id
-        for scope in db.query(m.AccountScope).filter(
-            m.AccountScope.account_id.in_(
-                {obs.account_id for obs in observations.values()}
+    ):
+        if role in SOURCE_MOVEMENT_KINDS:
+            sources[event_id].append(
+                {
+                    "observation_id": oid,
+                    "event_id": event_id,
+                    "kind": SOURCE_MOVEMENT_KINDS[role],
+                    "account_id": account_id,
+                    "date": day.isoformat(),
+                    "amount_cents": amount,
+                }
             )
+    entities = dict(
+        db.query(m.AccountScope.account_id, m.AccountScope.entity_id)
+        .filter(
+            m.AccountScope.account_id.in_({o.account_id for o in observations.values()})
         )
-    }
+        .all()
+    )
     links = defaultdict(list)
     for receipt in (
         db.query(m.RequestRecord)
@@ -174,33 +204,32 @@ def observation_states(db, observation_ids, through=None):
     from app.portfolio.transfer_associations import association_packets
 
     associations = association_packets(db, observation_ids)
-    result = []
     for ident in observation_ids:
         obs = observations[ident]
         active = sorted(i for i in per_observation[ident] if events[i].date <= through)
         rows_by_basis = ledger_input.project_bases(through, event_ids=active)
-        result.append(
-            _assemble_state(
-                db,
-                obs,
-                through,
-                active,
-                events,
-                rows_by_basis,
-                reviews[ident],
-                [
-                    (original, account)
-                    for original, account in sources
-                    if original.event_id in active
-                ],
-                ledger_input.project(obs.date, event_ids=active),
-                entities.get(obs.account_id),
-                links[ident],
-                associations[ident],
-                {i: revised[i] for i in active if i in revised},
-            )
+        # The original ordering is part of the state digest. Copy each
+        # source so mutating one packet cannot change a sibling packet.
+        originals = sorted(
+            (dict(row) for eid in active for row in sources.get(eid, ())),
+            key=lambda row: row["observation_id"],
         )
-    return result
+        state = _assemble_state(
+            db,
+            obs,
+            through,
+            active,
+            events,
+            rows_by_basis,
+            reviews[ident],
+            originals,
+            ledger_input.project(obs.date, event_ids=active),
+            entities.get(obs.account_id),
+            links[ident],
+            associations[ident],
+            {i: revised[i] for i in active if i in revised},
+        )
+        yield state, rows_by_basis
 
 
 def _assemble_state(
@@ -265,18 +294,7 @@ def _assemble_state(
         ],
         # These distinguish liability and transit activity from bank cash. The
         # immutable originals remain explicit even when two legs net to zero.
-        "source_observations": [
-            {
-                "observation_id": original.id,
-                "event_id": original.event_id,
-                "kind": SOURCE_MOVEMENT_KINDS[account.role],
-                "account_id": original.account_id,
-                "date": original.date.isoformat(),
-                "amount_cents": original.amount_cents,
-            }
-            for original, account in source_observations
-            if account.role in SOURCE_MOVEMENT_KINDS
-        ],
+        "source_observations": source_observations,
         "source_movements": [
             {
                 "kind": key[0],

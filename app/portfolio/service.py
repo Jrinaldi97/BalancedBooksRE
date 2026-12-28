@@ -59,6 +59,10 @@ def digest(value):
 
 
 def cents(value):
+    # SQLAlchemy already materializes Numeric ledger fields as Decimal.
+    # Other callers still convert text and floats via decimal strings.
+    if isinstance(value, Decimal):
+        return int(value * 100)
     return int(Decimal(str(value or 0)) * 100)
 
 
@@ -103,27 +107,45 @@ def line(account_id, amount, **dimensions):
 
 
 def balance(db, account_id, through=None, fund_id=None, item=None, property_id=None):
-    query = db.query(TransactionLine).join(
-        Transaction, Transaction.id == TransactionLine.transaction_id
+    line = TransactionLine
+    query = (
+        db.query(line.id, line.debit, line.credit)
+        .join(Transaction, Transaction.id == line.transaction_id)
+        .join(m.JournalScope, m.JournalScope.transaction_id == Transaction.id)
+        .filter(line.account_id == account_id)
     )
-    query = query.join(
-        m.JournalScope, m.JournalScope.transaction_id == Transaction.id
-    ).filter(TransactionLine.account_id == account_id)
     if through:
         query = query.filter(Transaction.date <= through)
-    from app.portfolio.allocations import effective_map, components
-
-    records = query.all()
-    # Account totals remain original physical amounts. Only dimensional reads
-    # need the append-only effective allocation history.
     if fund_id is None and item is None and property_id is None:
-        return sum(cents(r.debit) - cents(r.credit) for r in records)
-    replacements = effective_map(db, through, [r.id for r in records])
+        # Do not sum floating point SQLite values, even for a physical total.
+        return sum(cents(d) - cents(c) for _, d, c in query.yield_per(512))
+
+    # Keep the complete effective history for this account and date. A split
+    # may move money into a scope absent from the original journal line.
+    from app.portfolio.allocations import components, DIMENSIONS
+
+    allocation = m.LineAllocation
+    revisions = db.query(allocation.line_id, allocation.components).filter(
+        allocation.line_id.in_(query.with_entities(line.id))
+    )
+    if through is not None:
+        revisions = revisions.filter(allocation.date <= through)
+    replacements = {
+        row.line_id: row
+        for row in revisions.order_by(allocation.date, allocation.id).yield_per(256)
+    }
+    # One outer join preserves the missing-scope error instead of silently
+    # omitting a line. Use scalars to count even identical journal amounts.
+    scope = m.LineScope
+    scoped = query.outerjoin(scope, scope.line_id == line.id).add_columns(
+        scope.line_id, *(getattr(scope, name) for name in DIMENSIONS)
+    )
     total = 0
-    for row in records:
-        dim = get(db, m.LineScope, row.id)
+    for row in scoped.yield_per(512):
+        if row.line_id is None:
+            fail("not_found", f"LineScope {row.id} does not exist")
         for component in components(
-            row.id, cents(row.debit) - cents(row.credit), dim, replacements
+            row.id, cents(row.debit) - cents(row.credit), row, replacements
         ):
             if fund_id is not None and component.get("fund_id") != fund_id:
                 continue
@@ -470,6 +492,15 @@ def post(db, data, actor, allocation_journals=(), correction_custody_baselines=N
     account_changes = defaultdict(int)
     for (account_id, _), amount in cash_changes.items():
         account_changes[account_id] += amount
+    # Reuse only during this event's preflight. Never reuse after posting.
+    opening = {}
+
+    def before(account_id, fund_id):
+        key = account_id, fund_id
+        if key not in opening:
+            opening[key] = balance(db, account_id, data.date, fund_id)
+        return opening[key]
+
     for (account_id, fund_id), amount in cash_changes.items():
         sc = scope(db, account_id)
         if fund_id and amount < 0:
@@ -491,8 +522,8 @@ def post(db, data, actor, allocation_journals=(), correction_custody_baselines=N
                     },
                 )
             if (
-                balance(db, account_id, data.date, fund_id) + amount < 0
-                and not data.observed
+                not data.observed
+                and before(account_id, fund_id) + amount < 0
                 and not (
                     allocation_journals and db.info.get("joint_pool_scopes") is not None
                 )
@@ -507,18 +538,18 @@ def post(db, data, actor, allocation_journals=(), correction_custody_baselines=N
                     "account_id": account_id,
                     "fund_id": fund_id,
                     "fund_purpose": fund.purpose,
-                    "before_cents": balance(db, account_id, data.date, fund_id),
+                    "before_cents": before(account_id, fund_id),
                     "delta_cents": amount,
-                    "after_cents": balance(db, account_id, data.date, fund_id) + amount,
+                    "after_cents": before(account_id, fund_id) + amount,
                     "physical_cash_delta_cents": account_changes[account_id],
                     "source": data.source,
                     "affected_scopes": [
                         {
                             "account_id": a,
                             "fund_id": f,
-                            "before_cents": balance(db, a, data.date, f),
+                            "before_cents": before(a, f),
                             "delta_cents": n,
-                            "after_cents": balance(db, a, data.date, f) + n,
+                            "after_cents": before(a, f) + n,
                         }
                         for (a, f), n in cash_changes.items()
                     ],
@@ -536,8 +567,8 @@ def post(db, data, actor, allocation_journals=(), correction_custody_baselines=N
         if (
             sc.role == "bank"
             and account_changes[account_id] < 0
-            and balance(db, account_id, data.date) + account_changes[account_id] < 0
             and not data.observed
+            and before(account_id, None) + account_changes[account_id] < 0
         ):
             fail("insufficient_cash", "Planned payment exceeds supported bank cash")
     for adjustment in data.adjustments:

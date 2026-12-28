@@ -16,6 +16,20 @@ Tax = m.PayeeTax
 Observation = m.BankObservation
 Scope = m.AccountScope
 _SPACE = " \t\n\r\v\f\u00a0"
+_CARD = re.compile(
+    r"^(?:Buildium card )?(?:Charge|Merchant refund|Credit|Refund)(?:\s*\||:)\s*([^|]+)",
+    re.I,
+)
+_ZELLE = {
+    direction: re.compile(rf"^Zelle payment {direction} (.+?)(?: for | Conf#|$)", re.I)
+    for direction in ("to", "from")
+}
+_PURCHASE = re.compile(
+    r"^(?:POS Withdrawal\s+\(FIS\)|DEBIT CARD PURCHASE MERCHANT PURCHASE TERMINAL [0-9]+)\s+(.+)$",
+    re.I,
+)
+_TRANSFER = re.compile(r"^Zelle Transfer Conf# [\w-]+;\s*(.+)$", re.I)
+_SUFFIX = re.compile(r"\s+(?:X{3,}.*|\([^)]{4}\))$")
 
 
 def _latest(model, column, key):
@@ -139,7 +153,7 @@ def update_payee(db, data, actor):
     )
 
 
-def _observation_query(db):
+def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=True):
     # A paired transfer is evidence of the opposite account holder only when
     # both current events explicitly and reciprocally identify both bank legs.
     peer = aliased(Observation)
@@ -191,9 +205,6 @@ def _observation_query(db):
             Scope.role,
             Assignment.revision.label("assignment_revision"),
             Payee.id.label("payee_id"),
-            Profile.display_name,
-            Profile.legal_name,
-            Profile.revision.label("profile_revision"),
             status.label("status"),
             peer.id.label("paired_id"),
         )
@@ -233,13 +244,6 @@ def _observation_query(db):
             and_(holder_payee.entity_id == bank.entity_id, other.id.is_not(None)),
         )
         .outerjoin(Payee, Payee.id == effective)
-        .outerjoin(
-            Profile,
-            and_(
-                Profile.payee_id == Payee.id,
-                Profile.revision == _latest(Profile, "payee_id", Payee.id),
-            ),
-        )
         .filter(
             Scope.role.in_(["bank", "credit_card"]),
             Observation.status.in_(["imported", "posted"]),
@@ -254,64 +258,83 @@ def _observation_query(db):
             ),
         )
     )
+    if profiles:
+        q = q.outerjoin(
+            Profile,
+            and_(
+                Profile.payee_id == Payee.id,
+                Profile.revision == _latest(Profile, "payee_id", Payee.id),
+            ),
+        ).add_columns(
+            Profile.display_name,
+            Profile.legal_name,
+            Profile.revision.label("profile_revision"),
+        )
+    # Only a maintained account holder can be inferred from reciprocal bank
+    # legs. For external payees and confirmed-only queries, use the assignment
+    # indexes to narrow the observation set before inspecting source JSON.
+    # Old and retracted assignments are candidates only. The latest revision
+    # and the effective ID/status predicates below still decide membership.
+    if match_status == "confirmed" or (
+        match_payee_id is not None
+        and db.query(Payee.entity_id).filter_by(id=match_payee_id).scalar() is None
+    ):
+        candidates = select(Assignment.observation_id)
+        if match_payee_id is not None:
+            candidates = candidates.where(Assignment.payee_id == match_payee_id)
+        q = q.filter(Observation.id.in_(candidates))
+    if match_payee_id is not None:
+        q = q.filter(Payee.id == match_payee_id)
+    if match_status is not None:
+        q = q.filter(status == match_status)
     return q, status
 
 
-def _statement_name(row):
+def _statement_label(role, amount_cents, description):
     """Literal source labels are clues. They never assign a legal identity."""
-    text = row.description.strip()
-    if row.role == "credit_card":
-        match = re.match(
-            r"^(?:Buildium card )?(?:Charge|Merchant refund|Credit|Refund)(?:\s*\||:)\s*([^|]+)",
-            text,
-            re.I,
-        )
+    text = description.strip()
+    if role == "credit_card":
+        match = _CARD.match(text)
     else:
-        direction = "to" if row.amount_cents < 0 else "from"
-        match = re.match(
-            rf"^Zelle payment {direction} (.+?)(?: for | Conf#|$)", text, re.I
-        )
-        if not match and row.amount_cents < 0:
-            match = re.match(
-                r"^(?:POS Withdrawal\s+\(FIS\)|DEBIT CARD PURCHASE MERCHANT PURCHASE TERMINAL [0-9]+)\s+(.+)$",
-                text,
-                re.I,
-            )
+        direction = "to" if amount_cents < 0 else "from"
+        match = _ZELLE[direction].match(text)
+        if not match and amount_cents < 0:
+            match = _PURCHASE.match(text)
         if not match:
-            match = re.match(r"^Zelle Transfer Conf# [\w-]+;\s*(.+)$", text, re.I)
+            match = _TRANSFER.match(text)
     if match:
-        return (
-            re.sub(r"\s+(?:X{3,}.*|\([^)]{4}\))$", "", match[1].strip())[:250] or None
-        )
+        return _SUFFIX.sub("", match[1].strip())[:250] or None
 
 
 def _slot(row):
     from app.portfolio.service import digest
 
     result = dict(
-        payee_id=row.payee_id,
-        display_name=row.display_name,
-        legal_name=row.legal_name,
-        status=row.status,
-        direction="to" if row.amount_cents < 0 else "from",
-        assignment_revision=row.assignment_revision or 0,
-        profile_revision=row.profile_revision,
+        payee_id=row["payee_id"],
+        display_name=row["display_name"],
+        legal_name=row["legal_name"],
+        status=row["status"],
+        direction="to" if row["amount_cents"] < 0 else "from",
+        assignment_revision=row["assignment_revision"] or 0,
+        profile_revision=row["profile_revision"],
     )
-    if row.status == "unresolved":
-        result["statement_name"] = _statement_name(row)
-    if row.status == "linked_transfer":
-        result["paired_observation_id"] = row.paired_id
+    if row["status"] == "unresolved":
+        result["statement_name"] = _statement_label(
+            row["role"], row["amount_cents"], row["description"]
+        )
+    if row["status"] == "linked_transfer":
+        result["paired_observation_id"] = row["paired_id"]
     result["payee_digest"] = digest(
         [
-            row.observation_id,
-            row.fingerprint,
-            row.event_id,
-            row.observation_status,
-            row.account_id,
-            row.amount_cents,
-            row.date,
-            row.description,
-            row.reference,
+            row["observation_id"],
+            row["fingerprint"],
+            row["event_id"],
+            row["observation_status"],
+            row["account_id"],
+            row["amount_cents"],
+            row["date"],
+            row["description"],
+            row["reference"],
             result,
         ]
     )
@@ -322,7 +345,9 @@ def slots(db, ids):
     if not ids:
         return {}
     q, _ = _observation_query(db)
-    return {r.observation_id: _slot(r) for r in q.filter(Observation.id.in_(ids))}
+    return {
+        r.observation_id: _slot(r._mapping) for r in q.filter(Observation.id.in_(ids))
+    }
 
 
 def assign_payee(db, data, actor):
@@ -437,13 +462,13 @@ def register(
     stamp = _stamp(db, after_id, expected_book_digest)
     if start and end and start > end:
         fail("payee_dates", "Choose an ordered date range")
-    q, classification = _observation_query(db)
+    q, classification = _observation_query(
+        db, match_status=status, match_payee_id=payee_id, profiles=not counts_only
+    )
     for column, selected in (
-        (Payee.id, payee_id),
         (Observation.account_id, account_id),
         (Observation.id, observation_id),
         (Scope.entity_id, entity_id),
-        (classification, status),
     ):
         if selected is not None:
             q = q.filter(column == selected)
@@ -504,23 +529,25 @@ def register(
         .all()
     )
     result = []
-    for r in page[:limit]:
+    # Reuse one mapping for the page fields and the exact assignment digest.
+    for record in page[:limit]:
+        r = record._mapping
         row = dict(
-            observation_id=r.observation_id,
-            account_id=r.account_id,
-            entity_id=r.entity_id,
-            role=r.role,
-            date=r.date.isoformat(),
-            amount_cents=r.amount_cents,
-            description=r.description[:500],
-            reference=r.reference,
-            payment_rail=r.payment_rail,
-            observation_status=r.observation_status,
+            observation_id=r["observation_id"],
+            account_id=r["account_id"],
+            entity_id=r["entity_id"],
+            role=r["role"],
+            date=r["date"].isoformat(),
+            amount_cents=r["amount_cents"],
+            description=r["description"][:500],
+            reference=r["reference"],
+            payment_rail=r["payment_rail"],
+            observation_status=r["observation_status"],
             payee=_slot(r),
         )
         if observation_id:
             row["history_truncated"] = (
-                r.assignment_revision is not None and r.assignment_revision > 50
+                r["assignment_revision"] is not None and r["assignment_revision"] > 50
             )
             row["history"] = [
                 dict(
@@ -547,8 +574,20 @@ def directory(
     db, after_id=0, limit=50, expected_book_digest=None, payee_id=None, search=None
 ):
     stamp = _stamp(db, after_id, expected_book_digest)
+    # Keep contacts, source evidence and even the tax suffix out of search
+    # result sets. An explicit profile read still receives its masked detail.
     q = (
-        db.query(Payee, Profile, Tax.kind, Tax.last_four)
+        db.query(
+            Payee.id.label("payee_id"),
+            Payee.code,
+            Payee.entity_id,
+            Payee.party_id,
+            Profile.display_name,
+            Profile.legal_name,
+            Profile.kind,
+            Profile.revision,
+            and_(Tax.last_four.is_not(None), Tax.last_four != "").label("has_tax_id"),
+        )
         .select_from(Payee)
         .join(
             Profile,
@@ -567,7 +606,13 @@ def directory(
         .filter(Payee.id > after_id)
     )
     if payee_id:
-        q = q.filter(Payee.id == payee_id)
+        q = q.filter(Payee.id == payee_id).add_columns(
+            Profile.contact,
+            Profile.evidence,
+            Profile.actor,
+            Tax.kind.label("tax_id_kind"),
+            Tax.last_four,
+        )
     if search:
         q = q.filter(
             or_(
@@ -579,31 +624,33 @@ def directory(
         )
     page = q.order_by(Payee.id).limit(limit + 1).all()
     result = []
-    for payee, profile, kind, last in page[:limit]:
+    for profile in page[:limit]:
         item = dict(
-            payee_id=payee.id,
-            code=payee.code,
-            entity_id=payee.entity_id,
-            party_id=payee.party_id,
+            payee_id=profile.payee_id,
+            code=profile.code,
+            entity_id=profile.entity_id,
+            party_id=profile.party_id,
             display_name=profile.display_name,
             legal_name=profile.legal_name,
             kind=profile.kind,
             revision=profile.revision,
-            has_tax_id=bool(last),
+            has_tax_id=profile.has_tax_id,
         )
         if payee_id:
             item.update(
                 contact=profile.contact,
                 evidence=profile.evidence,
                 actor=profile.actor,
-                tax_id_kind=kind,
-                tax_id_masked="*****" + last if last else None,
+                tax_id_kind=profile.tax_id_kind,
+                tax_id_masked=(
+                    "*****" + profile.last_four if profile.last_four else None
+                ),
             )
         result.append(item)
     return dict(
         book_digest=stamp,
         payees=result,
-        next_after_id=page[limit - 1][0].id if len(page) > limit else None,
+        next_after_id=page[limit - 1].payee_id if len(page) > limit else None,
     )
 
 
@@ -614,7 +661,7 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
     stamp = _stamp(db, offset, expected)
     if start and end and start > end:
         fail("payee_dates", "Choose an ordered date range")
-    q, classification = _observation_query(db)
+    q, classification = _observation_query(db, match_status=status)
     if entity_id:
         q = q.filter(Scope.entity_id == entity_id)
     if account_id:
@@ -623,10 +670,8 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
         q = q.filter(Observation.date >= start)
     if end:
         q = q.filter(Observation.date <= end)
-    if status:
-        q = q.filter(classification == status)
     groups = {}
-    for row in (
+    for oid, description, amount, holder, role, pid, name, legal, identity in (
         q.with_entities(
             Observation.id,
             Observation.description,
@@ -641,26 +686,28 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
         .order_by(Observation.id)
         .yield_per(500)
     ):
-        label = _statement_name(row) if row.status == "unresolved" else None
-        key = (row.entity_id, row.status, row.payee_id, label)
+        label = (
+            _statement_label(role, amount, description)
+            if identity == "unresolved"
+            else None
+        )
+        key = (holder, identity, pid, label)
         if key not in groups:
             groups[key] = dict(
-                entity_id=row.entity_id,
-                payee_id=row.payee_id,
-                status=row.status,
-                display_name=row.display_name,
-                legal_name=row.legal_name,
+                entity_id=holder,
+                payee_id=pid,
+                status=identity,
+                display_name=name,
+                legal_name=legal,
                 statement_name=label,
                 observations=0,
                 incoming_cents=0,
                 outgoing_cents=0,
-                sample_observation_id=row.id,
+                sample_observation_id=oid,
             )
         item = groups[key]
         item["observations"] += 1
-        item["incoming_cents" if row.amount_cents > 0 else "outgoing_cents"] += abs(
-            row.amount_cents
-        )
+        item["incoming_cents" if amount > 0 else "outgoing_cents"] += abs(amount)
     ordered = sorted(
         groups.values(), key=lambda r: (-r["observations"], r["sample_observation_id"])
     )

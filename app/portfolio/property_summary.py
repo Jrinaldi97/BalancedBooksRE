@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 
 from app.models.accounts import Account
 from app.portfolio import models as m, reports
+from app.portfolio.ledger_snapshot import iter_ledger
 from app.portfolio.statement_pack import report_snapshot
 from app.portfolio.service import fail, get
 
@@ -72,7 +73,14 @@ def summary(
 
     # The ledger already projects dated allocations and basis adjustments.
     # Automatic reciprocal eliminations never affect these selected roles.
-    for line in reports.ledger(db, end, entities, property_id, basis=basis):
+    for line in iter_ledger(
+        db,
+        end,
+        entity_ids=entities,
+        property_id=property_id,
+        basis=basis,
+        property_start=start,
+    ):
         pid = line.get("property_id")
         if unassigned_only and pid is not None:
             continue

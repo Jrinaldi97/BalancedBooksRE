@@ -174,18 +174,7 @@ def _group_lines(db, label, report):
     """Workpapers through the cutoff, including entries with no effect on income."""
     groups = report["group_adjustments"]
     ids = {ln["account_id"] for group in groups for ln in group["lines"]}
-    accounts = reports._lookup(db, Account, ids, Account.name)
-    holders = {}
-    # The account scope uses account_id instead of id as its primary key.
-    ordered = sorted(ids)
-    for i in range(0, len(ordered), 500):
-        holders.update(
-            dict(
-                db.query(m.AccountScope.account_id, m.AccountScope.entity_id)
-                .filter(m.AccountScope.account_id.in_(ordered[i : i + 500]))
-                .all()
-            )
-        )
+    accounts = reports._group_accounts(db, ids)
     for group in groups:
         for number, line in enumerate(group["lines"], 1):
             ident = line["account_id"]
@@ -195,7 +184,7 @@ def _group_lines(db, label, report):
                 group_adjustment_id=group["id"],
                 adjustment_basis=group["basis"],
                 adjustment_line_number=number,
-                entity_id=holders[ident],
+                entity_id=accounts[ident].entity_id,
                 property_id=line.get("property_id"),
                 account_id=ident,
                 name=accounts[ident].name,
@@ -253,19 +242,17 @@ def compile_pack(
     if compare_start and compare_start > compare_end:
         fail("date_range", "Comparison end precedes start")
     args = (entity_ids, property_id, basis, group_id)
-    primary = reports.statements(db, start, end, *args)
-    prior = (
-        reports.statements(db, compare_start, compare_end, *args)
-        if compare_start
-        else None
-    )
+    if compare_start:
+        primary, prior = reports.comparative_statements(
+            db, start, end, compare_start, compare_end, *args
+        )
+    else:
+        primary, prior = reports.statements(db, start, end, *args), None
     current = _period(primary)
     comparison = _period(prior) if prior else None
     selected = primary["entity_ids"]
     changes = None
     if prior:
-        if set(prior["entity_ids"]) != set(selected):
-            fail("group_scope", "The two reporting periods must have the same members")
         changes = {
             group: {k: v - comparison["totals"][group][k] for k, v in totals.items()}
             for group, totals in current["totals"].items()

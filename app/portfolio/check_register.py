@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from datetime import date
 import re
 
-from sqlalchemy import func, literal_column, select, true, union_all
+from sqlalchemy import func, literal_column, null, select, true, union_all
 
 from app.portfolio import models as m
 from app.portfolio.agent_exports import book_digest
@@ -102,15 +102,47 @@ def _references(db, ids):
     link = m.DocumentLink
     documents = defaultdict(list)
     counts = Counter()
-    for oid, event_id, document_id, page in (
-        db.query(
-            family.c.oid, link.event_id, link.document_id, func.substr(link.page, 1, 49)
+    # Share one recursive family walk. Separate UNION ALL branches avoid
+    # multiplying documents by alerts, even when an event carries many of both.
+    linked = (
+        select(
+            family.c.oid.label("oid"),
+            link.id.label("record_id"),
+            link.event_id,
+            link.document_id,
+            func.substr(link.page, 1, 49),
         )
         .select_from(family)
         .join(link, link.event_id == family.c.eid)
-        .order_by(family.c.oid, link.id)
-        .yield_per(256)
-    ):
+    )
+    # A review explicitly attached to another observation stays there.
+    # Include event-only alerts (e.g. shortages) for the same holder.
+    obs, review, scope = m.BankObservation, m.ReviewItem, m.AccountScope
+    direct = select(review.observation_id, review.id, null(), null(), null()).where(
+        review.observation_id.in_(ids), review.status == "open"
+    )
+    related = (
+        select(family.c.oid, review.id, null(), null(), null())
+        .select_from(family)
+        .join(review, review.event_id == family.c.eid)
+        .join(obs, obs.id == family.c.oid)
+        .join(scope, scope.account_id == obs.account_id)
+        .where(
+            review.status == "open",
+            review.observation_id.is_(None),
+            review.entity_id == scope.entity_id,
+        )
+    )
+    reviews = defaultdict(list)
+    review_counts = Counter()
+    records = union_all(linked, direct, related).order_by("oid", "record_id")
+    for oid, ident, event_id, document_id, page in db.execute(records).yield_per(256):
+        # Only linked documents join on a non-null event ID.
+        if event_id is None:
+            review_counts[oid] += 1
+            if review_counts[oid] <= _REVIEW_LIMIT:
+                reviews[oid].append(ident)
+            continue
         counts[oid] += 1
         if counts[oid] <= _LINK_LIMIT:
             if page:
@@ -128,31 +160,6 @@ def _references(db, ids):
                     page=page or None,
                 )
             )
-
-    # A review explicitly attached to another observation stays there.
-    # Include event-only alerts (e.g. shortages) for the same holder.
-    obs, review, scope = m.BankObservation, m.ReviewItem, m.AccountScope
-    direct = select(review.observation_id.label("oid"), review.id.label("rid")).where(
-        review.observation_id.in_(ids), review.status == "open"
-    )
-    related = (
-        select(family.c.oid, review.id)
-        .select_from(family)
-        .join(review, review.event_id == family.c.eid)
-        .join(obs, obs.id == family.c.oid)
-        .join(scope, scope.account_id == obs.account_id)
-        .where(
-            review.status == "open",
-            review.observation_id.is_(None),
-            review.entity_id == scope.entity_id,
-        )
-    )
-    reviews = defaultdict(list)
-    review_counts = Counter()
-    for oid, rid in db.execute(union_all(direct, related).order_by("oid", "rid")):
-        review_counts[oid] += 1
-        if review_counts[oid] <= _REVIEW_LIMIT:
-            reviews[oid].append(rid)
 
     rec, revision = m.Reconciliation, m.ReconciliationRevision
     statements = defaultdict(list)

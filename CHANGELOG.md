@@ -5,6 +5,10 @@ Notable changes between releases. Format roughly follows
 used during development is captured here so the README can stay focused
 on what the software does, not on what sprint shipped what.
 
+## BalancedBooksRE 2.35.0 — December 28, 2026
+
+Large registers, property reports, statement comparisons and verification exports use fewer reads. Movement checks now count every matching physical line. The native Mac adapter checks the listener before sending credentials and offers a smaller company identity response. Saved previews and committed retries verify their original records. SQLite revision `bb0011` updates lookup indexes. The optional compact copy verifies the full snapshot before publishing a new file. See the [release and upgrade guide](docs/releases/2.35.0.md) and [previous reporting release](docs/releases/2.34.0.md).
+
 ## BalancedBooksRE 0.9.0 — November 19, 2026
 
 Posted withdrawals can use a verified own fund after their original obligation was classified and their funding review was marked as a software limitation. A single proposal can assess and resolve up to 100 withdrawals on one bank account, accounting for the full group's cash needs. Each receipt identifies the original bank line, effective funds, evidence and linked review. Both reporting bases are checked.

@@ -1,4 +1,13 @@
 {
+  "2.35.0": {
+    "title": "Faster BalancedBooksRE registers and verified company copies",
+    "items": [
+      "Open large review lists, trace a transaction and compare property statements with fewer database reads.",
+      "Movement checks now count every bank or card line, including separate lines with the same amount.",
+      "Reconnect ChatGPT or Codex after upgrading. BBRE checks the local service before sending credentials and can quickly confirm the selected company.",
+      "Use the Mac compact-copy command to save a smaller, verified company snapshot. The original stays in place."
+    ]
+  },
   "2.34.0": {
     "title": "BalancedBooksRE portfolio reporting",
     "items": [

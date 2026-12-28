@@ -10,6 +10,7 @@ from sqlalchemy.orm import aliased
 from app.portfolio import models as m
 from app.portfolio.reports import read_snapshot
 from app.portfolio.service import digest, fail, get
+from app.portfolio.schemas import MAX_ID
 
 
 def book_digest(db):
@@ -21,7 +22,7 @@ def review_register(
 ):
     if (
         type(after_id) is not int
-        or after_id < 0
+        or not 0 <= after_id <= MAX_ID
         or type(limit) is not int
         or not 1 <= limit <= 200
     ):
@@ -105,6 +106,8 @@ def proof_page(db, kind, identity, offset=0, limit=8192, expected_digest=None):
             ident = int(identity)
         except (TypeError, ValueError):
             fail("proof_identity", "Use a numeric proposal or review ID")
+        if not 1 <= ident <= MAX_ID:
+            fail("proof_identity", "Use a positive proposal or review ID in range")
         if kind == "proposal":
             projection = db.query(m.Proposal.preview).filter_by(id=ident).first()
             if projection is None:
@@ -114,7 +117,8 @@ def proof_page(db, kind, identity, offset=0, limit=8192, expected_digest=None):
             raw = get(db, m.ReviewItem, ident).resolution or ""
     else:
         fail("proof_kind", "Choose request, proposal or review proof")
-    proof_digest = hashlib.sha256(raw.encode()).hexdigest()
+    encoded = raw.encode()
+    proof_digest = hashlib.sha256(encoded).hexdigest()
     if (offset and not expected_digest) or (
         expected_digest and expected_digest != proof_digest
     ):
@@ -130,7 +134,7 @@ def proof_page(db, kind, identity, offset=0, limit=8192, expected_digest=None):
         "identity": identity,
         "sha256": proof_digest,
         "total_chars": len(raw),
-        "total_bytes": len(raw.encode()),
+        "total_bytes": len(encoded),
         "offset": offset,
         "text": raw[offset:end],
         "next_offset": end if end < len(raw) else None,

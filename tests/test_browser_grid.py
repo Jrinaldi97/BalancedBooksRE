@@ -474,6 +474,141 @@ def test_a_subtotal_cell_opens_the_class_and_back_from_its_drill_down_returns_to
         page.close()
 
 
+def test_saved_report_list_keeps_its_filter_and_ignores_late_responses(
+    browser, company
+):
+    page, _ = _open_at(browser, company, "#/reports")
+    try:
+        page.wait_for_selector("#saved-reports-region", state="attached")
+        # Control arrival order without waiting on a wall clock. Use the page's
+        # real list renderer and let the user type while the read is pending.
+        result = page.evaluate("""async () => {
+                const pending = [];
+                const get = API.get;
+                const rows = (name) => Array.from({length: 9}, (_, i) => ({
+                    id: i + 1, name: name + ' ' + i, report_type: 'profit_loss',
+                    parameters: {period: 'last_month'},
+                }));
+                const area = document.getElementById('saved-reports-region');
+                API.get = (path) => path === '/saved-reports'
+                    ? new Promise((resolve, reject) => pending.push({resolve, reject}))
+                    : get.call(API, path);
+                try {
+                    const initial = ReportsPage._refreshSaved();
+                    pending.shift().resolve(rows('Initial'));
+                    await initial;
+                    const earlier = ReportsPage._refreshSaved();
+                    const later = ReportsPage._refreshSaved();
+                    area.querySelector('input').value = ' 3';
+                    pending.pop().resolve(rows('Latest'));
+                    await later;
+                    pending.pop().resolve(rows('Stale'));
+                    await earlier;
+                    const failed = ReportsPage._refreshSaved();
+                    pending.pop().reject(new Error('offline'));
+                    await failed;
+                    const remaining = [...area.querySelectorAll('tr.saved-report-row')]
+                        .filter(row => !row.hidden).map(row => row.querySelector('a').textContent);
+                    const leaving = ReportsPage._refreshSaved();
+                    const replacement = area.cloneNode(false);
+                    area.replaceWith(replacement);
+                    pending.pop().resolve(rows('Late'));
+                    await leaving;
+                    return [area.querySelector('input').value, remaining, replacement.innerHTML];
+                } finally {
+                    API.get = get;
+                }
+            }""")
+        assert result == [" 3", ["Latest 3"], ""]
+    finally:
+        page.close()
+
+
+def test_grid_ignores_late_columns_errors_and_keyboard_state(
+    browser, company, divisions
+):
+    page, _ = _open_at(browser, company, BY_CLASS_URL)
+    try:
+        page.wait_for_selector("#report-content .pivot-grid")
+        result = page.evaluate(
+            """async ([id, report]) => {
+                const live = ReportsPage._live;
+                const pending = [];
+                const get = API.get;
+                const full = await API.get(report);
+                const part = await API.get(report + '&class_ids=' + id);
+                API.get = path => path.startsWith('/reports/profit-loss-by-class?')
+                    ? new Promise((resolve, reject) => pending.push({resolve, reject}))
+                    : get.call(API, path);
+                try {
+                    const old = live.render();
+                    const offline = live.render();
+                    live.params.class_ids = String(id);
+                    const latest = live.render();
+                    pending[2].resolve(part);
+                    await latest;
+                    const table = document.querySelector('#report-content .pivot-grid');
+                    const states = [];
+                    const observe = () => states.push([table.isConnected, ReportsPage._grid.names]);
+                    observe();
+                    pending[0].resolve(full);
+                    await old;
+                    observe();
+                    pending[1].reject(new Error('late failure'));
+                    await offline;
+                    observe();
+                    const current = live.render();
+                    pending[3].reject(new Error('current failure'));
+                    await current;
+                    return [states, document.querySelector('#report-content').textContent.trim()];
+                } finally {
+                    API.get = get;
+                }
+            }""",
+            [divisions["Framing"], BY_CLASS_URL[1:]],
+        )
+        assert result == [[[True, ["Framing"]]] * 3, "current failure"]
+        assert _query(_hash(page))["class_ids"] == str(divisions["Framing"])
+    finally:
+        page.close()
+
+
+def test_as_of_dialog_ignores_a_late_date_and_a_reply_after_close(browser, company):
+    page, _ = _open_at(browser, company, "#/reports")
+    try:
+        page.wait_for_selector("#saved-reports-region", state="attached")
+        result = page.evaluate(
+            """async ([start, end]) => {
+                const pending = [];
+                const drawn = [];
+                const load = (_period, range, filters) => new Promise(resolve =>
+                    pending.push(() => resolve(range.as_of_date + ' ' + filters.label)));
+                const opening = ReportsPage.openPeriodModal('As of', 'custom', load, 'Dates', true, {
+                    params: {label: 'first'}, prefill: {as_of_date: start},
+                    afterRender: (body, first) => drawn.push([body.textContent, first]),
+                });
+                const live = ReportsPage._live;
+                document.getElementById('report-custom-end').value = end;
+                live.params.label = 'second';
+                const newer = live.render();
+                live.params.label = 'third';
+                pending[1]();
+                await newer;
+                pending[0]();
+                await opening;
+                const closing = live.render();
+                closeModal();
+                pending[2]();
+                await closing;
+                return drawn;
+            }""",
+            list(SEPT),
+        )
+        assert result == [[f"{SEPT[1]} second", True]]
+    finally:
+        page.close()
+
+
 def test_the_class_p_and_l_saves_with_its_class_and_reopens(
     browser, company, divisions
 ):
@@ -485,9 +620,17 @@ def test_the_class_p_and_l_saves_with_its_class_and_reopens(
     try:
         page.wait_for_selector("#class-pl-body table")
         page.wait_for_function(f"({TITLE})() === 'Profit & Loss — Plumbing'")
+        # Saving updates the list behind this dialog. Reopening the report
+        # asynchronously can put it back after Escape and lose its focus.
+        content = page.locator("#class-pl-body").element_handle()
+        button = page.get_by_role("button", name="Add to Saved Reports…")
+        button.focus()
         page.evaluate("() => { window.prompt = () => 'Plumbing, September'; }")
-        page.get_by_role("button", name="Add to Saved Reports…").click()
+        button.click()
         page.wait_for_selector("#saved-reports-list")
+        assert content.evaluate("(node) => node.isConnected")
+        assert page.evaluate(MODAL_SHOWN)
+        assert button.evaluate("(node) => document.activeElement === node")
         saved = next(
             s
             for s in company.get("/api/saved-reports").json()
@@ -643,6 +786,7 @@ def test_choosing_columns_says_filtered_and_rides_on_the_address_and_exports(
         assert page.locator("#grid-chooser").is_hidden(), "Apply folds the panel away"
         choose.click()
         page.get_by_role("button", name="Show every class").click()
+        page.wait_for_selector("#report-content .pivot-grid")
         page.wait_for_function("() => !document.querySelector('.grid-filtered')")
         empty.check()
         page.wait_for_function(
@@ -662,6 +806,8 @@ def test_choosing_columns_says_filtered_and_rides_on_the_address_and_exports(
         assert "Drywall" not in _heads(page)
         assert _query(_hash(page))["show"] == "active"
         page.select_option("#grid-show", "all")
+        # Loading clears the note before the replacement headings are drawn.
+        page.wait_for_selector("#report-content .pivot-grid")
         page.wait_for_function("() => !document.querySelector('.grid-filtered')")
         assert "Drywall (archived)" in _heads(page)
 
@@ -845,6 +991,7 @@ def test_choosing_only_classes_with_no_activity_shows_the_empty_state_and_the_co
 
         # "Show every class" from the empty state brings the grid back
         page.get_by_role("checkbox", name="Show classes with no activity").uncheck()
+        page.wait_for_selector("#report-content .pivot-grid")
         page.wait_for_function(
             "() => ![...document.querySelectorAll('#report-content thead th')].some(t => t.textContent.trim() === 'Dormant')"
         )

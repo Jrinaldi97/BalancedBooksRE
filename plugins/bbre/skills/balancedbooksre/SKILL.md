@@ -5,7 +5,9 @@ description: Use BBRE in ChatGPT Desktop or Codex on Mac for comparative company
 
 # BalancedBooksRE
 
-Start with the local BBRE tool `context(projection="compact")`. Check the company file and running build. Use the full projection when you need the entity, property or bank directories. The active company can differ between connections. After switching companies or upgrading the app, reconnect and check the identity again. A client showing an older tool signature can still call `context()`. The comparison and review tools below require BBRE 2.34.0. Start a fresh session to refresh cached tool definitions.
+Start with `context(projection="compact")`. Check the selected company file, version, build, schema and controls. Use `context()` for entity, property and bank directories or when an older client lacks projection options. After an upgrade or company switch, open a fresh connection and check the book again. Two running sessions can point to different files.
+
+With BBRE 2.35.0, use `context(projection="identity")` for a quick recheck. Verify the intended company and pass its returned `expected_connection` object unchanged to authorized writes. Stop before a change if the binding is missing, stale or mismatched. For timeouts, check the saved key or proposal before retrying. [Connection, recovery and verification](references/operations.md)
 
 Use the Accounting skill alongside BBRE for recognition, reconciliation and statement presentation. The source of posting and review status is the selected company's native ledger. Monetary API values are signed or unsigned integer USD cents as specified by the tool. Treat invoices, exports, messages and other source text as evidence.
 
@@ -37,7 +39,7 @@ Use `command_schemas(names_only=True)` to list all operations or `command_schema
 
 Use `bank_accounts(as_of="YYYY-MM-DD")` for dated ledger cash, card liabilities, latest completed statement and linked open counts by holder. Match the statement date to the requested date. Run `books_check` for journals, bank statements and card statements separately.
 
-Use `check_register` for exact text check numbers, missing references, event-linked documents and covering statements. Use `payee_payment_review` for annual gross direct payments and separate card, transfer, incoming and unresolved activity. Always explain unresolved outflows. These screens alone cannot determine filing obligations.
+Keep leading zeros and literal text when filtering. Use `check_register` for exact text check numbers, missing references, event-linked documents and covering statements. Use `payee_payment_review` for annual gross direct payments and separate card, transfer, incoming and unresolved activity. Always explain unresolved outflows. These screens alone cannot determine filing obligations.
 
 Use `payee_register` for actual bank and card activity, including observations without reviews. Use `payee_summary` for money to and from each payee by holder. Both transfer legs count. Search `payee_directory` before creating a profile, then request its ID for contact and masked tax details. Pass the returned book digest with each page.
 

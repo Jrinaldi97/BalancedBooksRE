@@ -1,6 +1,10 @@
 """Source-linked portfolio statements in integer cents, never stored balances."""
 
 from collections import defaultdict
+import json
+
+from sqlalchemy import func, select
+
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
@@ -28,34 +32,72 @@ def ledger(
     basis="accrual",
     event_ids=None,
 ):
-    from app.portfolio.ledger_snapshot import LedgerSnapshot
+    from app.portfolio.ledger_snapshot import iter_ledger
 
-    snapshot = LedgerSnapshot(
-        db,
-        end,
-        entity_ids=entity_ids,
-        account_id=account_id,
-        event_ids=event_ids,
-        candidate_property_id=property_id,
-        adjustments=basis == "modified_cash_bank_posting",
+    return list(
+        iter_ledger(
+            db,
+            end,
+            entity_ids=entity_ids,
+            account_id=account_id,
+            event_ids=event_ids,
+            property_id=property_id,
+            basis=basis,
+        )
     )
-    return snapshot.project(end, property_id=property_id, basis=basis)
+
+
+def _id_batches(db, ids):
+    """Bound bind parameters and round trips when tracing a whole portfolio."""
+    if len(ids) > 500 and db.get_bind().dialect.name == "sqlite":
+        # A single bound array avoids thousands of individual SQL variables.
+        # Keep the subquery on the right so SQLite can use each target index.
+        for start in range(0, len(ids), 8192):
+            values = func.json_each(json.dumps(ids[start : start + 8192])).table_valued(
+                "value"
+            )
+            yield select(values.c.value)
+    else:
+        for start in range(0, len(ids), 500):
+            yield ids[start : start + 500]
 
 
 def _lookup(db, model, ids, *columns):
     """Read requested scalar columns in bounded batches and reject missing IDs."""
     selected = sorted(set(ids))
     result = {}
-    for start in range(0, len(selected), 500):
+    for batch in _id_batches(db, selected):
         result.update(
             (row[0], row)
-            for row in db.query(model.id, *columns).filter(
-                model.id.in_(selected[start : start + 500])
-            )
+            for row in db.query(model.id, *columns).filter(model.id.in_(batch))
         )
     for ident in selected:
         if ident not in result:
             fail("not_found", f"{model.__name__} {ident} does not exist")
+    return result
+
+
+def _group_accounts(db, ids):
+    """Resolve group workpaper accounts and holders without per-line ORM reads."""
+    scope = m.AccountScope
+    result = {}
+    for batch in _id_batches(db, sorted(ids)):
+        result.update(
+            (row.id, row)
+            for row in db.query(
+                Account.id,
+                Account.name,
+                Account.account_type,
+                scope.entity_id,
+                scope.role,
+            )
+            .join(scope, scope.account_id == Account.id)
+            .filter(Account.id.in_(batch))
+        )
+    for ident in ids - result.keys():
+        # Preserve the original missing account or holder error.
+        get(db, Account, ident)
+        get(db, scope, ident)
     return result
 
 
@@ -69,6 +111,7 @@ def statement_rows(
     group_id=None,
     *,
     account_id=None,
+    _comparison=None,
 ):
     """Shared period projection for statements and account drill-downs.
 
@@ -121,21 +164,32 @@ def statement_rows(
     members = set(selected)
     if property_id:
         get(db, m.Property, property_id)
+    segment = bool(property_id and len(selected) > 1)
     if account_id is not None:
         account = get(db, m.AccountScope, account_id)
         if account.entity_id not in members:
             fail("report_scope", "The selected account is outside the reporting scope")
+        # A single-account drill-down needs the other side only when this
+        # account can itself participate in automatic reciprocal elimination.
+        segment = segment and account.role in (
+            "due_from",
+            "due_to",
+            "custody_asset",
+            "custody_liability",
+        )
     # A property can hold just one side of a reciprocal advance. Decide
     # which pairs belong to it before narrowing to a single account.
-    segment = bool(property_id and len(selected) > 1)
-    rows = ledger(
-        db,
-        end,
-        selected,
-        property_id,
-        account_id=None if segment else account_id,
-        basis=basis,
-    )
+    if _comparison is not None:
+        rows = _comparison(end, selected)
+    else:
+        rows = ledger(
+            db,
+            end,
+            selected,
+            property_id,
+            account_id=None if segment else account_id,
+            basis=basis,
+        )
     elimination_rows = []
     if len(selected) > 1:
         custody = _lookup(
@@ -207,32 +261,41 @@ def statement_rows(
     group_adjustments = []
     group_cash_events = set()
     if report_group:
-        for adjustment in (
+        adjustments = (
             db.query(m.GroupAdjustment)
             .order_by(m.GroupAdjustment.id)
             .filter(
                 m.GroupAdjustment.group_id == report_group.id,
                 m.GroupAdjustment.date <= end,
+                m.GroupAdjustment.basis.in_(("both", basis)),
             )
-        ):
-            if adjustment.basis not in ("both", basis):
-                continue
+            .all()
+        )
+        accounts = _group_accounts(
+            db,
+            {
+                ln["account_id"]
+                for adjustment in adjustments
+                for ln in adjustment.lines
+                if account_id is None or ln["account_id"] == account_id
+            },
+        )
+        for adjustment in adjustments:
             group_adjustments.append(values(adjustment))
             group_cash_events.update(adjustment.cash_flow_event_ids)
             for ln in adjustment.lines:
                 if account_id is not None and ln["account_id"] != account_id:
                     continue
-                acct = get(db, Account, ln["account_id"])
-                sc = get(db, m.AccountScope, acct.id)
+                acct = accounts[ln["account_id"]]
                 rows.append(
                     {
                         **ln,
                         "event_id": -adjustment.id,
-                        "entity_id": sc.entity_id,
+                        "entity_id": acct.entity_id,
                         "date": adjustment.date.isoformat(),
                         "name": acct.name,
                         "type": acct.account_type.value,
-                        "role": sc.role,
+                        "role": acct.role,
                         "opening": False,
                         "virtual": True,
                         "reason": adjustment.reason,
@@ -272,8 +335,7 @@ def _settlement_accounts(db, event_ids, through, *, include_cards=False):
         } - parents.keys()
     cash = defaultdict(dict)
     keys = sorted(parents)
-    for start in range(0, len(keys), 500):
-        batch = keys[start : start + 500]
+    for batch in _id_batches(db, keys):
         for model in (m.JournalScope, m.CashClassification, m.LineAllocation):
             relation = (
                 model.transaction_id == TransactionLine.transaction_id
@@ -317,7 +379,7 @@ def _mixed_source_events(db, event_ids, through):
     """Check asset and debt roles outside this scope without returning their lines."""
     debt, assets = set(), set()
     keys = sorted(event_ids)
-    for start in range(0, len(keys), 500):
+    for batch in _id_batches(db, keys):
         roles = (
             db.query(m.JournalScope.event_id, m.AccountScope.role)
             .select_from(m.JournalScope)
@@ -327,7 +389,7 @@ def _mixed_source_events(db, event_ids, through):
                 m.AccountScope, m.AccountScope.account_id == TransactionLine.account_id
             )
             .filter(
-                m.JournalScope.event_id.in_(keys[start : start + 500]),
+                m.JournalScope.event_id.in_(batch),
                 m.AccountScope.role.in_(("debt", "fixed_asset", "project")),
                 Transaction.date <= through,
             )
@@ -337,8 +399,61 @@ def _mixed_source_events(db, event_ids, through):
     return debt & assets
 
 
+def comparative_statements(
+    db, start, end, compare_start, compare_end, entity_ids, property_id, basis, group_id
+):
+    """Share posted inputs only within a single comparison, newest cutoff first.
+
+    Validate each perimeter before reading it. Each period applies its own
+    effective allocations, classifications, eliminations and adjustments.
+    """
+    from app.portfolio.ledger_snapshot import LedgerSnapshot
+
+    packet = members = None
+
+    def project(through, selected):
+        nonlocal packet, members
+        if packet is None:
+            members = set(selected)
+            packet = LedgerSnapshot(
+                db,
+                through,
+                entity_ids=selected,
+                candidate_property_id=property_id,
+                adjustments=basis == "modified_cash_bank_posting",
+            )
+        elif set(selected) != members:
+            fail("group_scope", "The two reporting periods must have the same members")
+        return packet._statement_view(through, property_id, basis)
+
+    def period(first, last):
+        return statements(
+            db,
+            first,
+            last,
+            entity_ids,
+            property_id,
+            basis,
+            group_id,
+            _comparison=project,
+        )
+
+    if end >= compare_end:
+        return period(start, end), period(compare_start, compare_end)
+    comparison = period(compare_start, compare_end)
+    return period(start, end), comparison
+
+
 def statements(
-    db, start, end, entity_ids=None, property_id=None, basis="accrual", group_id=None
+    db,
+    start,
+    end,
+    entity_ids=None,
+    property_id=None,
+    basis="accrual",
+    group_id=None,
+    *,
+    _comparison=None,
 ):
     (
         rows,
@@ -347,7 +462,16 @@ def statements(
         elimination_rows,
         group_adjustments,
         group_cash_events,
-    ) = statement_rows(db, start, end, entity_ids, property_id, basis, group_id)
+    ) = statement_rows(
+        db,
+        start,
+        end,
+        entity_ids,
+        property_id,
+        basis,
+        group_id,
+        _comparison=_comparison,
+    )
     members = set(selected)
     issues = []
     balances = defaultdict(int)
@@ -541,9 +665,16 @@ def statements(
             )
     for ident, lines in events.items():
         if ident in candidates and ident not in cash_linked:
-            noncash.append({"event_id": ident, "lines": lines})
+            target = noncash
         elif ident in mixed:
-            mixed_financing.append({"event_id": ident, "lines": lines})
+            target = mixed_financing
+        else:
+            continue
+        # Only the lines returned to callers need a private copy of the
+        # comparison's internal view, including overlapping report periods.
+        if _comparison is not None:
+            lines = [dict(line) for line in lines]
+        target.append({"event_id": ident, "lines": lines})
     if mixed_financing:
         issues.append(
             f"Review {len(mixed_financing)} cash-linked asset and debt "
@@ -602,17 +733,27 @@ def statements(
                 }
             )
     if report_group:
-        for adjustment in db.query(m.GroupAdjustment).filter(
-            m.GroupAdjustment.group_id == report_group.id,
-            m.GroupAdjustment.date >= start,
-            m.GroupAdjustment.date <= end,
-        ):
-            if adjustment.basis == "both":
-                continue
+        specific = (
+            db.query(m.GroupAdjustment)
+            .filter(
+                m.GroupAdjustment.group_id == report_group.id,
+                m.GroupAdjustment.date >= start,
+                m.GroupAdjustment.date <= end,
+                m.GroupAdjustment.basis != "both",
+            )
+            .all()
+        )
+        types = _lookup(
+            db,
+            Account,
+            (ln["account_id"] for a in specific for ln in a.lines),
+            Account.account_type,
+        )
+        for adjustment in specific:
             change = -sum(
                 ln["debit_cents"] - ln["credit_cents"]
                 for ln in adjustment.lines
-                if get(db, Account, ln["account_id"]).account_type.value in PL
+                if types[ln["account_id"]].account_type.value in PL
             )
             basis_bridge.append(
                 {

@@ -83,20 +83,11 @@ def admission(db, payload, authority, actor):
         svc.fail(
             "idempotency_conflict", "This retry key was used for different contents"
         )
-    runtime.check_connection(
-        db, payload.expected_connection, lambda: svc.digest(commands())
-    )
+    current_schema = svc.digest(commands())
+    runtime.check_connection(db, payload.expected_connection, current_schema)
     if old or row:
         return operation_status(db, payload.key), False
-    binding = {
-        "company_session_id": runtime.company_session_id(db),
-        "command_schema_digest": svc.digest(commands()),
-        **{
-            key: runtime.BUILD_IDENTITY[key]
-            for key in ("source_tree_sha256", "executable_sha256")
-            if runtime.BUILD_IDENTITY[key]
-        },
-    }
+    binding = runtime.connection_binding(runtime.company_session_id(db), current_schema)
     if not binding["company_session_id"]:
         svc.fail(
             "company_identity_unavailable",
@@ -403,7 +394,7 @@ def record_verification(db, data, actor):
     from app.portfolio import service as svc
 
     record = svc.get(db, m.RequestRecord, data.request_key)
-    effect = runtime.operation_result(record.result)["effect_digest"]
+    effect = runtime.effect_digest(record.result)
     if effect != data.effect_digest:
         svc.fail(
             "verification_effect",

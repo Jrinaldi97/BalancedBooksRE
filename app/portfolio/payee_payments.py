@@ -6,14 +6,16 @@ tax identity, or filing entity from a statement label, contact or fund.
 
 from collections import Counter, defaultdict
 from datetime import date
+from functools import cache
 import re
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, literal_column, select
+from sqlalchemy.orm import aliased
 
 from app.models.accounts import Account, AccountType
 from app.models.transactions import TransactionLine
 from app.portfolio import models as m
-from app.portfolio.payees import _observation_query, _stamp, _statement_name
+from app.portfolio.payees import _observation_query, _stamp, _statement_label
 from app.portfolio.review_workspace import current_records
 from app.portfolio.schemas import MAX_ID
 from app.portfolio.service import cents, fail, get
@@ -34,9 +36,17 @@ def _links(db):
             cards[bank] = "card_" + kind
 
     transfers = set()
-    for (ids,) in db.query(m.Event.source["observation_ids"]).filter(
+    pairs = db.query(m.Event.source["observation_ids"]).filter(
         m.Event.kind.in_(["posted_internal_transfer", "posted_intercompany"])
-    ):
+    )
+    if db.get_bind().dialect.name == "sqlite":
+        # Match the existing JSON expression index. Transfer links require an
+        # actual array and can legitimately point outside the statement year.
+        pairs = pairs.filter(
+            func.json_type(m.Event.source, literal_column("'$.observation_ids'"))
+            == "array"
+        )
+    for (ids,) in pairs:
         if isinstance(ids, list):
             transfers.update(i for i in ids if type(i) is int)
     receipt = m.RequestRecord
@@ -93,6 +103,16 @@ def _expense_proofs(db, start, end):
     a, e, j = m.ManagementAllocation, m.Event, m.JournalScope
     line, app, item = TransactionLine, m.ItemApplication, m.OpenItem
     returned_items = select(app.item_id).where(app.amount_cents < 0)
+    # A direct expense must be the only effective posting for its observation.
+    # Check the indexed correction edges of the candidate instead of loading
+    # every revision in the company. Neither check has a date cutoff.
+    revision = aliased(e)
+    child = select(revision.id).where(revision.corrects_id == e.id).exists()
+    sibling = (
+        select(revision.id)
+        .where(revision.corrects_id == e.corrects_id, revision.id != e.id)
+        .exists()
+    )
     proofs = defaultdict(list)
     q = (
         db.query(
@@ -109,6 +129,7 @@ def _expense_proofs(db, start, end):
             item.kind.label("item_kind"),
             item.account_id.label("item_account_id"),
             app.item_id.in_(returned_items).label("has_return"),
+            (child | sibling).label("revised"),
         )
         .select_from(a)
         .join(e, e.id == a.event_id)
@@ -146,7 +167,7 @@ def _expense_proofs(db, start, end):
     return proofs
 
 
-def _classify(row, links, proofs, corrections, open_reviews):
+def _classify(row, links, proofs, open_reviews):
     """One reason per observation. Returns and mixed payments stay visible."""
     cards, transfers, components, applications, conflicts = links
     oid = row.observation_id
@@ -184,15 +205,15 @@ def _classify(row, links, proofs, corrections, open_reviews):
         return "review", "evidence_conflict"
     if oid in open_reviews:
         return "review", "open_classification_review"
-    if len(proofs.get(oid, ())) != 1:
+    matches = proofs().get(oid, ())
+    if len(matches) != 1:
         return "review", "expense_not_established"
-    proof = proofs[oid][0]
+    proof = matches[0]
     if (
         (proof.corrects_id or proof.event_id) != row.event_id
         or proof.entity_id != row.entity_id
         or proof.amount_cents != row.amount_cents
-        or corrections.get(row.event_id, set()) - {proof.event_id}
-        or proof.event_id in corrections
+        or proof.revised
     ):
         return "review", "mixed_or_revised_posting"
     if proof.has_return:
@@ -201,9 +222,11 @@ def _classify(row, links, proofs, corrections, open_reviews):
 
 
 def _add(totals, bucket, amount):
-    entry = totals.setdefault(
-        bucket, dict(observations=0, outgoing_cents=0, incoming_cents=0)
-    )
+    entry = totals.get(bucket)
+    if entry is None:
+        entry = totals[bucket] = dict(
+            observations=0, outgoing_cents=0, incoming_cents=0
+        )
     entry["observations"] += 1
     entry["outgoing_cents" if amount < 0 else "incoming_cents"] += abs(amount)
 
@@ -219,6 +242,29 @@ def _excerpt(text, limit):
         text,
     )
     return text[:limit] or None
+
+
+def _source_clues(db, page):
+    """Load bank narratives only for review rows on the requested page."""
+    requested = {r["observation_id"]: r for r in page if r["bucket"] == "review"}
+    if not requested:
+        return
+    o = m.BankObservation
+    for oid, description, reference in db.query(
+        o.id, func.substr(o.description, 1, 512), o.reference
+    ).filter(o.id.in_(requested)):
+        row = requested[oid]
+        row["source_clues"] = dict(
+            description=_excerpt(description, 240),
+            reference=_excerpt(reference, 80),
+            statement_name=(
+                _excerpt(
+                    _statement_label(row["role"], row["amount_cents"], description), 160
+                )
+                if row["payee_status"] == "unresolved"
+                else None
+            ),
+        )
 
 
 def _screen(direct, review, unidentified):
@@ -292,7 +338,7 @@ def review(
             )
     start, end = date(year, 1, 1), date(year, 12, 31)
     o, sc, p = m.BankObservation, m.AccountScope, m.Payee
-    q, identity = _observation_query(db)
+    q, identity = _observation_query(db, match_status=status, match_payee_id=payee_id)
     q = (
         q.outerjoin(m.Event, m.Event.id == o.event_id)
         .with_entities(
@@ -315,25 +361,20 @@ def review(
         )
         .filter(o.date.between(start, end))
     )
-    if view == "transactions":
-        q = q.add_columns(
-            func.substr(o.description, 1, 512).label("description"), o.reference
-        )
     for column, value in (
         (sc.entity_id, entity_id),
-        (p.id, payee_id),
         (o.account_id, account_id),
-        (identity, status),
     ):
         if value is not None:
             q = q.filter(column == value)
+
+    # Resolve proofs once in this read snapshot, only if a payment survives
+    # the identity, transfer, rail and review checks. Never reuse across calls.
+    @cache
+    def proofs():
+        return _expense_proofs(db, start, end)
+
     links = _links(db)
-    proofs = _expense_proofs(db, start, end) if status in (None, "confirmed") else {}
-    corrections = defaultdict(set)
-    for original, revised in db.query(m.Event.corrects_id, m.Event.id).filter(
-        m.Event.corrects_id.is_not(None)
-    ):
-        corrections[original].add(revised)
     r = m.ReviewItem
     open_reviews = {
         oid
@@ -347,7 +388,7 @@ def review(
     count = direct = pending = 0
     unidentified = {}
     for row in q.order_by(o.id).yield_per(500):
-        selected, reason = _classify(row, links, proofs, corrections, open_reviews)
+        selected, reason = _classify(row, links, proofs, open_reviews)
         if selected == "direct":
             direct -= row.amount_cents
         elif selected == "review" and row.amount_cents < 0:
@@ -396,25 +437,17 @@ def review(
                 reason=reason,
             )
             if selected == "direct":
-                proof = proofs[oid][0]
+                proof = proofs()[oid][0]
                 entry.update(
                     expense_account_id=proof.account_id,
                     expense_event_id=proof.event_id,
                     item_id=proof.item_id,
                 )
-            if selected == "review":
-                entry["source_clues"] = dict(
-                    description=_excerpt(row.description, 240),
-                    reference=_excerpt(row.reference, 80),
-                    statement_name=(
-                        _excerpt(_statement_name(row), 160)
-                        if row.status == "unresolved"
-                        else None
-                    ),
-                )
             rows.append(entry)
         count += 1
     size = count
+    if view == "transactions":
+        _source_clues(db, rows)
     if view == "summary":
         size = len(groups)
         rows = sorted(
