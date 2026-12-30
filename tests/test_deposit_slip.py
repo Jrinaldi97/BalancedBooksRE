@@ -10,6 +10,7 @@ the total, tagged like every other document; a void deposit's says VOID.
 import pytest
 
 from app.services import pdf_service
+from tests.upload_images import PNG, PNG_URI
 
 
 @pytest.fixture
@@ -91,12 +92,12 @@ def test_a_void_deposits_slip_says_so(client, deposit, monkeypatch):
 def test_the_slip_carries_the_company_logo(client, deposit, monkeypatch):
     r = client.post(
         "/api/uploads/logo",
-        files={"file": ("logo.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        files={"file": ("logo.png", PNG, "image/png")},
     )
     assert r.status_code == 200, r.text
     monkeypatch.setattr(pdf_service, "render_pdf", lambda html, **kw: html.encode())
     html = client.get(f"/api/deposits/{deposit['id']}/pdf").text
-    assert "data:image/png;base64,iVBORw0KGgo=" in html
+    assert PNG_URI in html
 
 
 def test_a_missing_deposit_is_404(client, seed_accounts):

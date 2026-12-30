@@ -1,7 +1,7 @@
 {
   "name": "bbre",
-  "version": "2.35.1",
-  "description": "Compare financial statements, trace fund shortages, review payee payments and reconcile local BalancedBooksRE accounts on Mac.",
+  "version": "2.36.0",
+  "description": "Compare property and payee activity over time, audit bank imports, trace open items and reconcile local BalancedBooksRE books on Mac.",
   "author": {
     "name": "BalancedBooksRE"
   },
@@ -13,7 +13,7 @@
   "interface": {
     "displayName": "BBRE",
     "shortDescription": "BalancedBooksRE accounting",
-    "longDescription": "Compare financial statements, trace fund shortages, review payee payments and reconcile local BalancedBooksRE accounts on Mac.",
+    "longDescription": "Compare property and payee activity over time, audit bank imports, trace open items and reconcile local BalancedBooksRE books on Mac.",
     "developerName": "BalancedBooksRE",
     "category": "Productivity",
     "defaultPrompt": [

@@ -39,6 +39,7 @@ from app.services import (
     ocr_regions,
     ocr_service,
     ocr_template_store,
+    upload_limits,
 )
 from app.services.rate_limit import limiter
 from app.services.settings_service import get_setting_raw
@@ -65,6 +66,23 @@ def _sanitize_filename(raw: str) -> str:
     if not cleaned or cleaned.startswith(".") or "/" in cleaned or "\\" in cleaned:
         raise HTTPException(status_code=400, detail="Invalid filename")
     return cleaned
+
+
+def _check_scan_image(content: bytes, content_type: str) -> None:
+    """Check the raster header before any OCR engine decodes the scan."""
+    try:
+        with upload_limits.open_image(
+            content, upload_limits.SCAN_IMAGE_FORMATS
+        ) as image:
+            if image.format != content_type.split("/")[1].upper():
+                raise ValueError("Image type mismatch")
+    except upload_limits.ImageTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read the image. Use a valid PNG, JPEG or WebP scan.",
+        ) from exc
 
 
 @router.get("/status", response_model=OcrStatusResponse)
@@ -105,15 +123,16 @@ async def scan_receipt(
             status_code=400, detail=f"File extension '{extension}' not allowed"
         )
 
+    if content_type != "application/pdf":
+        await upload_limits.read_in_worker(_check_scan_image, content, content_type)
+
     engine = ocr_engines.get_engine(get_setting_raw(db, "ocr_engine"))
     reason = engine.unavailable_reason()
     if reason:
         return OcrReceiptResponse(ocr_available=False, message=reason)
 
     # Rasterize PDFs (page 1, per spec §3; native on Windows/macOS, poppler
-    # elsewhere — pdf_raster.py); images pass
-    # through as-is — Tesseract decodes PNG/JPEG/WebP natively, so no image
-    # library is involved on the Python side.
+    # elsewhere — pdf_raster.py). A checked image retains its original bytes.
     multi_page = False
     try:
         if content_type == "application/pdf":
@@ -121,6 +140,8 @@ async def scan_receipt(
             multi_page = page_count > 1
         else:
             ocr_input = content
+    except upload_limits.ImageTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -197,6 +218,16 @@ async def scan_receipt(
             if ocr_template_store.reads_are_clean(reads):
                 template_applied = True
                 partial_reasons = []
+
+    if result.engine == "vision":
+        candidate = ocr_service.vision_tax_candidate(raw_text, extracted)
+        if candidate is not None:
+            extracted["tax"] = candidate
+            extracted["tax_detected"] = True
+            template_applied = False
+            partial_reasons.append(
+                "Check the printed tax amount. Vision read an ambiguous tax label."
+            )
 
     return OcrReceiptResponse(
         intake_id=intake_id,

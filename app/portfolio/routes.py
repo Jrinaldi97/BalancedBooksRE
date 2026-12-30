@@ -23,6 +23,7 @@ from app.database import get_db
 from app.services.validation_messages import validation_diagnostics
 from app.models.accounts import Account
 from app.portfolio import models as m, schemas as s, service as svc, reports
+from app.portfolio.periods import Period, PropertyMetric, PayeeMetric
 from app.portfolio.workflows import CATALOGS, Workflow
 from app.portfolio.imports import parse_bank
 from app.portfolio import runtime
@@ -118,7 +119,7 @@ def context(
         "company_file": Path(database).name if database else None,
         "database_engine": db.get_bind().dialect.name,
         "app_version": __version__,
-        "portfolio_release": "2026.12-movements.2.35.1.1",
+        "portfolio_release": "2026.12-periods.2.36.0.1",
         "schema_revisions": versions,
         "command_schema_digest": schema_digest(),
         "company_session_id": session_id,
@@ -148,19 +149,20 @@ def context(
             "upstream_base_version": UPSTREAM_BASE_VERSION,
             "local_statement_files": os.environ.get("SLOWBOOKS_DESKTOP") == "1"
             and bool(os.environ.get("SLOWBOOKS_DATA_DIR")),
-            "upstream_reviewed_version": "2.33.6",
-            "upstream_reviewed_release": "bb6ede5b3ebc3d25aeb0b56211f8d2a00da601d7",
-            "upstream_reviewed_main": "e84b8c8bac21a0a0b2828b8cea356ebf00d747c5",
-            "upstream_reviewed_candidate": "834a5db7fb708618e87b71c29328bfd4f33c5483",
-            "upstream_reviewed_candidate_version": "2.34.0-rc.2",
-            "upstream_reviewed_candidate_build": "915851b7a49cb937e477ddcc1b6d0babeaf23316",
+            "upstream_reviewed_version": "2.34.2",
+            "upstream_reviewed_release": "8e13f36d09d4a4fca19dce543e5d316c87c7732a",
+            "upstream_reviewed_main": "b61e99abdba908d48af127430aedec0ccec6c605",
+            "upstream_reviewed_candidate": "63d80598182bcfd9f56a2337809e7f377aed4a0e",
+            "upstream_reviewed_candidate_version": "2.34.2",
+            "upstream_reviewed_candidate_build": "8e13f36d09d4a4fca19dce543e5d316c87c7732a",
         },
         "agent_contract": {
             "observation_states_max_ids": 200,
             "command_workflows": list(CATALOGS),
             "workflow_help": "Use command_schemas(workflow=..., names_only=True) to find commands and read tools. Workflows are for discovery only.",
-            "reporting": "Use statement_pack to compare two periods or see compact statements and checks. Use statement_activity for account drill-down and property_summary for portfolio-wide property earnings, bank movements and deposit liabilities. Keep basis and scope fixed. Export a PDF or CSV locally with export_statement_pack.",
-            "review_tools": "shortage_register groups open alerts by bank and fund. Review the individual shortage_assessment before acting. payee_payment_review separates direct payments, cards, transfers, incoming funds and unresolved evidence by holder. check_register finds typed checks and separates document links from covering statements.",
+            "reporting": "Use statement_pack to compare two periods or see compact statements and checks. Use statement_activity for account drill-down and property_summary for portfolio-wide property earnings, bank movements and deposit liabilities. Use period and metric on property_summary or payee_summary for calendar columns. Use export_property_summary for a private period report. Keep basis and scope fixed. Export a PDF or CSV locally with export_statement_pack.",
+            "bank_sources": "Compare a complete local bank preview to retained source rows with bank_import_audit. For a registered XLS or XLSX use bank_workbook_check with explicit headers. A difference is a research lead, never authority to post.",
+            "review_tools": "open_item_register separates recognition dates and applications through as_of. Check every affected day before settlement. shortage_register groups open alerts by bank and fund. Review the individual shortage_assessment before acting. payee_payment_review separates direct payments, cards, transfers, incoming funds and unresolved evidence by holder. check_register finds typed checks and separates document links from covering statements.",
             "payees": "Use payee_register for actual bank/card legs and payee_directory for identities. Payee metadata has a separate payee_digest. Statement labels are evidence only. Tax IDs use the local terminal.",
             "projections": ["full", "compact"],
             "mutation_preconditions": runtime.ConnectionExpectation.model_json_schema(),
@@ -709,7 +711,10 @@ async def import_preview(
 ):
     try:
         content = await file.read(25 * 1024 * 1024 + 1)
-        return parse_bank(
+        from app.services.upload_limits import read_in_worker
+
+        return await read_in_worker(
+            parse_bank,
             content,
             file.filename or "bank.csv",
             json.loads(mapping),
@@ -1479,6 +1484,9 @@ def payee_summary(
     offset: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
+    period: Period | None = None,
+    metric: PayeeMetric | None = None,
+    payee_id: _RecordId | None = None,
     db: Session = Depends(get_db),
 ):
     from app.portfolio.payees import summary
@@ -1494,6 +1502,9 @@ def payee_summary(
             offset,
             limit,
             expected_book_digest,
+            period=period,
+            metric=metric,
+            payee_id=payee_id,
         )
     except svc.Problem as exc:
         raise error(exc) from exc
@@ -1511,6 +1522,8 @@ def property_summary(
     offset: int = Query(0, ge=0, le=s.MAX_ID),
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
+    period: Period | None = None,
+    metric: PropertyMetric | None = None,
     db: Session = Depends(get_db),
 ):
     from app.portfolio.property_summary import summary
@@ -1528,6 +1541,8 @@ def property_summary(
             offset=offset,
             limit=limit,
             expected_book_digest=expected_book_digest,
+            period=period,
+            metric=metric,
         )
     except svc.Problem as exc:
         raise error(exc) from exc
@@ -1711,5 +1726,179 @@ def export_statement_pack(
     try:
         data = statement_pack.compile_pack(db, for_export=True, **params)
         return save_pack(Path(folder) / "Exports", data, file_format)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/bank-import-audit")
+def bank_import_audit(
+    account_id: _RecordId | None = None,
+    source_sha256: str | None = Query(None, pattern="^[a-f0-9]{64}$"),
+    source_sheet: str | None = Query(None),
+    unsheeted_only: bool = False,
+    expected_movement_digest: str | None = Query(None, pattern="^[a-f0-9]{64}$"),
+    view: Literal["sources", "rows"] = "sources",
+    offset: int = Query(0, ge=0, le=s.MAX_ID),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.bank_sources import audit
+
+    try:
+        return audit(
+            db,
+            account_id=account_id,
+            source_sha256=source_sha256,
+            source_sheet=source_sheet,
+            unsheeted_only=unsheeted_only,
+            expected_movement_digest=expected_movement_digest,
+            view=view,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.post("/property-summary/export")
+def export_property_summary(
+    start: date,
+    end: date,
+    period: Period,
+    metric: PropertyMetric,
+    expected_book_digest: str,
+    file_format: Literal["csv", "pdf"],
+    basis: statement_pack.Basis = "accrual",
+    entity_id: _RecordId | None = None,
+    property_id: _RecordId | None = None,
+    view: Literal["properties", "property_entity"] = "properties",
+    unassigned_only: bool = False,
+    db: Session = Depends(get_db),
+):
+    from pathlib import Path
+    from app.portfolio.property_summary import summary
+    from app.portfolio.property_exports import save
+
+    folder = os.environ.get("SLOWBOOKS_DATA_DIR")
+    if os.environ.get("SLOWBOOKS_DESKTOP") != "1" or not folder:
+        raise HTTPException(
+            409, detail="Use the native desktop service to save property reports"
+        )
+    try:
+        data = summary(
+            db,
+            start,
+            end,
+            basis=basis,
+            entity_id=entity_id,
+            property_id=property_id,
+            view=view,
+            unassigned_only=unassigned_only,
+            period=period,
+            metric=metric,
+            expected_book_digest=expected_book_digest,
+            for_export=True,
+        )
+        return save(Path(folder) / "Exports", data, file_format)
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/open-item-register")
+def open_item_register(
+    as_of: date,
+    start: date | None = None,
+    end: date | None = None,
+    entity_id: _RecordId | None = None,
+    property_id: _RecordId | None = None,
+    item_id: _RecordId | None = None,
+    kind: (
+        Literal[
+            "income",
+            "expense",
+            "asset",
+            "party_receivable",
+            "party_payable",
+            "owner_custody",
+        ]
+        | None
+    ) = None,
+    status: Literal["open", "applied", "exception"] | None = None,
+    view: Literal["items", "applications"] = "items",
+    offset: int = Query(0, ge=0, le=s.MAX_ID),
+    limit: int = Query(50, ge=1, le=200),
+    expected_book_digest: str | None = None,
+    db: Session = Depends(get_db),
+):
+    from app.portfolio.open_items import register
+
+    try:
+        return register(
+            db,
+            as_of,
+            start=start,
+            end=end,
+            entity_id=entity_id,
+            property_id=property_id,
+            item_id=item_id,
+            kind=kind,
+            status=status,
+            view=view,
+            offset=offset,
+            limit=limit,
+            expected_book_digest=expected_book_digest,
+        )
+    except svc.Problem as exc:
+        raise error(exc) from exc
+
+
+@router.get("/bank-workbook-check")
+async def bank_workbook_check(
+    account_id: _RecordId,
+    location_id: _RecordId,
+    source_sha256: Annotated[str, Query(pattern="^[a-f0-9]{64}$")],
+    date_column: Annotated[str, Query(min_length=1, max_length=255)],
+    expected_book_digest: str,
+    source_sheet: str | None = Query(None, min_length=1, max_length=255),
+    description_column: str | None = None,
+    reference_column: str | None = None,
+    amount_column: str | None = None,
+    debit_column: str | None = None,
+    credit_column: str | None = None,
+    header_row: int = Query(1, ge=1, le=20000),
+    view: Literal["exceptions", "all"] = "exceptions",
+    offset: int = Query(0, ge=0, le=s.MAX_ID),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    from app.services.upload_limits import read_in_worker
+    from app.portfolio.workbook_check import check
+
+    if os.environ.get("SLOWBOOKS_DESKTOP") != "1":
+        raise HTTPException(
+            409, detail="Use the native desktop service to check a local workbook"
+        )
+    try:
+        return await read_in_worker(
+            check,
+            db,
+            account_id=account_id,
+            location_id=location_id,
+            source_sha256=source_sha256,
+            source_sheet=source_sheet,
+            date_column=date_column,
+            description_column=description_column,
+            reference_column=reference_column,
+            amount_column=amount_column,
+            debit_column=debit_column,
+            credit_column=credit_column,
+            expected_book_digest=expected_book_digest,
+            header_row=header_row,
+            view=view,
+            offset=offset,
+            limit=limit,
+        )
     except svc.Problem as exc:
         raise error(exc) from exc

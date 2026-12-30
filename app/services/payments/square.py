@@ -32,7 +32,12 @@ from typing import Mapping, Optional
 from app.models.invoices import Invoice
 from app.services.accounting import _q
 from app.services.payments import _http
-from app.services.payments.base import CheckoutSession, PaymentProvider, PaymentResult
+from app.services.payments.base import (
+    CheckoutSession,
+    PaymentProvider,
+    PaymentResult,
+    captured_cents,
+)
 from app.services.donor_documents import document_label
 from app.services.terminology import document_reference, terms_for
 
@@ -116,6 +121,12 @@ def webhook_signature(signature_key: str, notification_url: str, body: bytes) ->
 # ── Provider ─────────────────────────────────────────────────────────────
 
 
+def _usd_amount(money) -> Decimal | None:
+    if isinstance(money, dict) and money.get("currency") == "USD":
+        return captured_cents(money.get("amount"))
+    return None
+
+
 class SquareProvider(PaymentProvider):
     name = "square"
     display_name = "Square"
@@ -141,9 +152,7 @@ class SquareProvider(PaymentProvider):
     ) -> CheckoutSession:
         resp = _http.send(build_payment_link_request(invoice, settings, base_url))
         if resp.status_code not in (200, 201):
-            logger.error(
-                "Square payment link failed: %s %s", resp.status_code, resp.text
-            )
+            logger.error("Square payment link failed: HTTP %s", resp.status_code)
             raise ValueError(
                 f"Square payment link creation failed (HTTP {resp.status_code})"
             )
@@ -184,23 +193,21 @@ class SquareProvider(PaymentProvider):
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Invalid webhook payload") from exc
 
-        if event.get("type") != "payment.updated":
+        if not isinstance(event, dict) or event.get("type") != "payment.updated":
             return None
-        payment = ((event.get("data") or {}).get("object") or {}).get("payment") or {}
-        if payment.get("status") != "COMPLETED":
+        data = event.get("data")
+        obj = data.get("object") if isinstance(data, dict) else None
+        payment = obj.get("payment") if isinstance(obj, dict) else None
+        if not isinstance(payment, dict) or payment.get("status") != "COMPLETED":
             return None
         order_id = payment.get("order_id")
-        if not order_id:
+        amount = _usd_amount(payment.get("amount_money"))
+        if not isinstance(order_id, str) or not order_id or amount is None:
             return None
-        amount_cents = (payment.get("amount_money") or {}).get("amount")
         return PaymentResult(
             status="paid",
             external_id=order_id,
-            amount=(
-                Decimal(amount_cents) / Decimal("100")
-                if amount_cents is not None
-                else None
-            ),
+            amount=amount,
             invoice_id=None,  # resolved by checkout_external_id lookup
             raw=payment,
         )
@@ -214,19 +221,21 @@ class SquareProvider(PaymentProvider):
         if resp.status_code != 200:
             return PaymentResult(status="unknown", external_id=external_id)
         order = resp.json().get("order") or {}
+        if not isinstance(order, dict) or order.get("id") != external_id:
+            return PaymentResult(status="unknown", external_id=external_id)
         state = order.get("state")
         if state == "CANCELED":
             return PaymentResult(status="cancelled", external_id=external_id, raw=order)
         if _order_is_paid(order):
-            amount_cents = (order.get("total_money") or {}).get("amount")
+            amount = _usd_amount(order.get("total_money"))
+            if amount is None:
+                return PaymentResult(
+                    status="unknown", external_id=external_id, raw=order
+                )
             return PaymentResult(
                 status="paid",
                 external_id=external_id,
-                amount=(
-                    Decimal(amount_cents) / Decimal("100")
-                    if amount_cents is not None
-                    else None
-                ),
+                amount=amount,
                 invoice_id=None,
                 raw=order,
             )
@@ -247,5 +256,10 @@ def _order_is_paid(order: dict) -> bool:
         return False
     if not order.get("tenders"):
         return False
-    net_due = (order.get("net_amount_due_money") or {}).get("amount")
-    return net_due == 0
+    net_due = order.get("net_amount_due_money")
+    return (
+        isinstance(net_due, dict)
+        and net_due.get("currency") == "USD"
+        and type(net_due.get("amount")) is int
+        and net_due["amount"] == 0
+    )

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import get_db
+from app.models.accounts import Account
 from app.models.bills import Bill, BillStatus, BillPayment, BillPaymentAllocation
 from app.models.contacts import Vendor
 from app.schemas.bills import BillPaymentCreate, BillPaymentResponse
@@ -98,7 +99,22 @@ def create_bill_payment(data: BillPaymentCreate, db: Session = Depends(get_db)):
     # bill balances left behind (#284: the default bank answered None
     # when 1000 was missing, and the payment committed without a journal).
     ap_id = get_ap_account_id(db)
-    bank_id = data.pay_from_account_id or get_checking_account_id(db)
+    bank_id = data.pay_from_account_id
+    if bank_id is None:
+        bank_id = get_checking_account_id(db)
+    # #1906: a default is subject to the same active-account rule as an
+    # explicit selection. Check before creating a payment or changing a bill.
+    bank = db.query(Account).filter_by(id=bank_id).with_for_update().first()
+    if bank is None:
+        raise HTTPException(status_code=404, detail="Pay-from account not found")
+    if not bank.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The pay-from account is inactive. Supply an active bank or "
+                "credit card account in pay_from_account_id. Nothing was saved."
+            ),
+        )
 
     payment = BillPayment(
         vendor_id=data.vendor_id,

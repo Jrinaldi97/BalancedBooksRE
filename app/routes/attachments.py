@@ -19,8 +19,11 @@ from app.database import get_db
 from app.models.attachments import Attachment
 from app.schemas.attachments import AttachmentResponse
 from app.services import file_store
+from app.services.upload_limits import read_limited
 
 router = APIRouter(prefix="/api/attachments", tags=["attachments"])
+
+_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 
 # The record types a file can be attached to. The user-provided entity_type
 # is routed through this dict, so only these words are ever stored. (It was
@@ -146,9 +149,14 @@ async def upload_attachment(
             detail=f"MIME type '{file.content_type}' not allowed",
         )
 
-    content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 50MB)")
+    try:
+        content = await read_limited(file, _MAX_ATTACHMENT_BYTES)
+    except HTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        raise HTTPException(
+            status_code=400, detail="File too large (max 50MB)"
+        ) from exc
 
     # A row of its own every time: a second "receipt.pdf" on the same record
     # is a second file, and the first is kept.

@@ -548,7 +548,9 @@ def test_mcp_request_recovery_uses_query_not_path(monkeypatch):
     assert captured == [("GET", "/requests", {"key": "a/../b", "projection": "full"})]
 
 
-@pytest.mark.parametrize("path", ["/statement-pack/export", "/review-workbook"])
+@pytest.mark.parametrize(
+    "path", ["/statement-pack/export", "/review-workbook", "/property-summary/export"]
+)
 def test_file_export_timeout_warns_against_repeated_save(monkeypatch, path):
     attempts = []
 

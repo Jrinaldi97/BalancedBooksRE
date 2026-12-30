@@ -19,6 +19,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 
@@ -26,7 +27,12 @@ from app.database import get_db
 from app.models.invoices import Invoice, InvoiceStatus
 from app.routes.invoices.visibility import require_sender
 from app.services.payments import get_provider, provider_settings
-from app.services.payments.recorder import record_provider_payment
+from app.services.payments.checkout import (
+    checkout_id,
+    record_checkout,
+    usd_checkout,
+    valid_checkout_id,
+)
 from app.services.rate_limit import limiter
 
 
@@ -89,20 +95,20 @@ def create_checkout(
         raise HTTPException(status_code=400, detail="Invoice is already paid or void")
     if invoice.balance_due <= 0:
         raise HTTPException(status_code=400, detail="No balance due")
-    from app.services.currency import document_currency, home_currency
-
-    if document_currency(invoice, db) != home_currency(db):
+    if not usd_checkout(db, invoice):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Online checkout is only available for home-currency invoices; "
-                "record this payment manually"
+                "Online checkout requires a USD home-currency invoice. "
+                "Record this payment manually."
             ),
         )
 
     base_url = str(request.base_url).rstrip("/")
     try:
         checkout = provider.create_checkout(invoice, settings, base_url)
+        if not valid_checkout_id(checkout.external_id):
+            raise ValueError("Unsupported checkout id")
     except Exception as exc:
         raise _provider_error(provider, "checkout", exc) from None
 
@@ -116,17 +122,31 @@ def create_checkout(
     return {"checkout_url": checkout.url}
 
 
+WEBHOOK_BODY_LIMIT = 1024 * 1024
+
+
 @router.post("/{provider_name}/webhook")
 async def provider_webhook(
     provider_name: str, request: Request, db: Session = Depends(get_db)
 ):
     """Handle a provider webhook. Signature verification IS the auth."""
     provider = _resolve_provider(provider_name)
-    settings = provider_settings(db, provider)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > WEBHOOK_BODY_LIMIT:
+            raise HTTPException(status_code=413, detail="Payment notice exceeds 1 MB")
+        body.extend(chunk)
+    # PayPal verification can require network I/O. Keep the local API loop
+    # responsive and avoid holding a database connection during upload.
+    return await run_in_threadpool(
+        _verify_payment, db, provider, bytes(body), request.headers
+    )
 
-    payload = await request.body()
+
+def _verify_payment(db, provider, payload, headers):
+    settings = provider_settings(db, provider)
     try:
-        result = provider.verify_webhook(payload, request.headers, settings)
+        result = provider.verify_webhook(payload, headers, settings)
     except ValueError:
         raise HTTPException(
             status_code=400, detail="Payment webhook could not be verified."
@@ -136,31 +156,7 @@ async def provider_webhook(
 
     if result is None:
         return {"status": "ignored"}
-    if result.status != "paid" or result.amount is None:
-        return {"status": "ignored"}
-
-    invoice_id = result.invoice_id
-    if invoice_id is None:
-        # Providers without metadata passthrough resolve the invoice by the
-        # stored checkout id.
-        invoice = (
-            db.query(Invoice)
-            .filter(Invoice.checkout_external_id == result.external_id)
-            .first()
-        )
-        if not invoice:
-            return {"status": "invoice_not_found"}
-        invoice_id = invoice.id
-
-    status = record_provider_payment(
-        db,
-        provider.name,
-        provider.display_name,
-        invoice_id,
-        result.external_id,
-        result.amount,
-    )
-    return {"status": status}
+    return {"status": record_checkout(db, provider, result)}
 
 
 @router.post("/{provider_name}/check-status/{invoice_id}")
@@ -176,29 +172,26 @@ def check_status(provider_name: str, invoice_id: int, db: Session = Depends(get_
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    external_id = (
-        invoice.checkout_external_id
-        if invoice.checkout_provider == provider.name
-        else None
-    )
-    if provider.name == "stripe" and not external_id:
-        external_id = invoice.stripe_checkout_session_id
+    external_id = checkout_id(invoice, provider.name)
     if not external_id:
         return {"status": "no_checkout"}
 
+    if not usd_checkout(db, invoice):
+        return {"status": "ignored", "provider_status": "unknown"}
     try:
-        result = provider.poll_status(external_id, settings)
+        result = provider.poll_for_invoice(external_id, settings, invoice.id)
     except Exception as exc:
         raise _provider_error(provider, "payment status check", exc) from None
     if result.status == "paid" and result.amount is not None:
-        recorded = record_provider_payment(
+        recorded = record_checkout(
             db,
-            provider.name,
-            provider.display_name,
-            result.invoice_id or invoice.id,
-            result.external_id,
-            result.amount,
+            provider,
+            result,
+            expected_invoice_id=invoice.id,
+            expected_external_id=external_id,
         )
+        if recorded == "ignored":
+            return {"status": "ignored", "provider_status": "unknown"}
         return {"status": recorded, "provider_status": result.status}
     return {"status": "not_paid", "provider_status": result.status}
 

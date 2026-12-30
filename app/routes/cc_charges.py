@@ -65,14 +65,20 @@ def list_cc_charges(db: Session = Depends(get_db)):
 def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
     check_closing_date(db, data.date)
 
-    cc_account_id = data.card_account_id or get_cc_account_id(db)
-    if not cc_account_id:
-        raise HTTPException(
-            status_code=400, detail="Credit Card account (2100) not found"
-        )
-    card = db.query(Account).filter(Account.id == cc_account_id).first()
+    cc_account_id = data.card_account_id
+    if cc_account_id is None:
+        cc_account_id = get_cc_account_id(db)
+    card = db.query(Account).filter_by(id=cc_account_id).with_for_update().first()
     if not card:
         raise HTTPException(status_code=404, detail="Card account not found")
+    if not card.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The credit card account is inactive. Supply an active card in "
+                "card_account_id. Nothing was saved."
+            ),
+        )
     if card.account_type.value != "liability":
         raise HTTPException(
             status_code=400,

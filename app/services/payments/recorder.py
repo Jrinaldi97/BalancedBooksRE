@@ -34,7 +34,7 @@ def record_provider_payment(
     """Record a captured online payment against an invoice.
 
     Returns a status string: "payment_recorded" | "already_processed" |
-    "invoice_not_found" | "invoice_already_settled".
+    "invoice_not_found" | "invoice_already_settled" | "ignored".
 
     Idempotency under contention: providers retry webhooks with backoff on
     any non-2xx; two deliveries can land milliseconds apart (and a poll can
@@ -46,7 +46,7 @@ def record_provider_payment(
     # Defensive: Payment.reference is String(100); every current provider's
     # ids fit, but a silent truncation would break idempotency.
     if len(external_id) > 100:
-        raise ValueError(f"external_id too long for Payment.reference: {external_id}")
+        raise ValueError("external_id too long for Payment.reference")
 
     invoice = (
         db.query(Invoice).filter(Invoice.id == invoice_id).with_for_update().first()
@@ -56,9 +56,20 @@ def record_provider_payment(
 
     existing = db.query(Payment).filter(Payment.reference == external_id).first()
     if existing:
+        # A coincidental reference on another invoice must not turn the
+        # public return page into confirmation of payment on this one.
+        if (
+            existing.method != provider_name
+            or existing.is_voided
+            or not any(a.invoice_id == invoice.id for a in existing.allocations)
+        ):
+            return "ignored"
         return "already_processed"
 
-    if invoice.status in (InvoiceStatus.PAID, InvoiceStatus.VOID):
+    if (
+        invoice.status in (InvoiceStatus.PAID, InvoiceStatus.VOID)
+        or invoice.balance_due <= 0
+    ):
         return "invoice_already_settled"
 
     # Cap at balance due

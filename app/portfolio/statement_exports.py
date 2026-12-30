@@ -491,14 +491,21 @@ def pdf_bytes(pack):
 def save_pack(folder: Path, pack, file_format):
     if file_format not in ("pdf", "csv"):
         fail("export_format", "Choose PDF or CSV")
+    content = pdf_bytes(pack) if file_format == "pdf" else csv_bytes(pack)
+    return save_content(
+        folder, pack, file_format, content, "Statements", pack["current"]["end"]
+    )
+
+
+def save_content(folder, pack, file_format, content, prefix, end):
+    """Publish complete, private report bytes to the app-controlled directory."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink() or not folder.is_dir():
         fail(
             "export_location",
             "Choose a local Exports directory without a symbolic link",
         )
-    content = pdf_bytes(pack) if file_format == "pdf" else csv_bytes(pack)
-    name = f"Statements-{pack['current']['end']}-{uuid.uuid4().hex}.{file_format}"
+    name = f"{prefix}-{end}-{uuid.uuid4().hex}.{file_format}"
     path = folder / name
     fd, temp = tempfile.mkstemp(dir=folder, prefix=".statement-")
     try:

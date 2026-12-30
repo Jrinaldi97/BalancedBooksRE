@@ -9,26 +9,12 @@ from collections import Counter, defaultdict
 from app.models.accounts import Account
 from app.portfolio import models as m, reports
 from app.portfolio.ledger_snapshot import iter_ledger
+from app.portfolio.periods import Columns, PropertyMetric
+from typing import get_args
 from app.portfolio.statement_pack import report_snapshot
 from app.portfolio.service import fail, get
 
-_FIELDS = (
-    "income_cents",
-    "expense_cents",
-    "cost_of_goods_sold_cents",
-    "net_income_cents",
-    "bank_management_income_cents",
-    "bank_management_expense_cents",
-    "bank_management_other_cents",
-    "bank_management_net_cents",
-    "bank_movement_cents",
-    "deposit_opening_cents",
-    "deposit_change_cents",
-    "deposit_ending_cents",
-    "last_month_rent_opening_cents",
-    "last_month_rent_change_cents",
-    "last_month_rent_ending_cents",
-)
+_FIELDS = get_args(PropertyMetric)
 
 
 def summary(
@@ -44,6 +30,9 @@ def summary(
     offset=0,
     limit=50,
     expected_book_digest=None,
+    period=None,
+    metric=None,
+    for_export=False,
 ):
     """Reconcile the same scope by property or by property and entity."""
     if start > end:
@@ -55,6 +44,19 @@ def summary(
         fail("report_scope", "Choose a statement basis and a property view")
     if property_id is not None and unassigned_only:
         fail("report_scope", "Choose a property or unassigned lines alone")
+    if metric is not None and period is None:
+        fail("period", "Choose a period for the selected measure")
+    columns = (
+        Columns(
+            start,
+            end,
+            period,
+            metric if metric is not None else "net_income_cents",
+            _FIELDS,
+        )
+        if period is not None
+        else None
+    )
     stamp = report_snapshot(db, offset, limit, expected_book_digest)
     if entity_id is not None:
         get(db, m.Entity, entity_id)
@@ -66,10 +68,12 @@ def summary(
     buckets = defaultdict(Counter)
     participants = defaultdict(set)
 
-    def group(pid, eid):
+    def record(pid, eid, day, field, amount):
         key = (pid, eid if view == "property_entity" else None)
         participants[key].add(eid)
-        return buckets[key]
+        buckets[key][field] += amount
+        if columns:
+            columns.add(key, day, field, amount)
 
     # The ledger already projects dated allocations and basis adjustments.
     # Automatic reciprocal eliminations never affect these selected roles.
@@ -87,21 +91,21 @@ def summary(
         amount = line["debit_cents"] - line["credit_cents"]
         role = line["role"]
         current = not reports.before_period(line, first)
+        eid, day = line["entity_id"], line["date"]
         if role in ("deposit", "last_month_rent"):
-            values = group(pid, line["entity_id"])
-            values[role + ("_change_cents" if current else "_opening_cents")] -= amount
-            values[role + "_ending_cents"] -= amount
+            field = role + ("_change_cents" if current else "_opening_cents")
+            record(pid, eid, day, field, -amount)
+            record(pid, eid, day, role + "_ending_cents", -amount)
         elif current and line["type"] in reports.PL:
-            values = group(pid, line["entity_id"])
             if line["type"] == "income":
-                values["income_cents"] -= amount
+                record(pid, eid, day, "income_cents", -amount)
             elif line["type"] == "cogs":
-                values["cost_of_goods_sold_cents"] += amount
+                record(pid, eid, day, "cost_of_goods_sold_cents", amount)
             else:
-                values["expense_cents"] += amount
-            values["net_income_cents"] -= amount
+                record(pid, eid, day, "expense_cents", amount)
+            record(pid, eid, day, "net_income_cents", -amount)
         elif current and role == "bank" and not line["virtual"]:
-            group(pid, line["entity_id"])["bank_movement_cents"] += amount
+            record(pid, eid, day, "bank_movement_cents", amount)
 
     # Keep management activity separate. A designated settlement may be on
     # a different date from the recognized expense or accrued income.
@@ -111,6 +115,7 @@ def summary(
             allocation.property_id,
             allocation.entity_id,
             allocation.amount_cents,
+            allocation.date,
             Account.account_type,
         )
         .join(Account, Account.id == allocation.account_id)
@@ -122,15 +127,15 @@ def summary(
         q = q.filter(allocation.property_id == property_id)
     if unassigned_only:
         q = q.filter(allocation.property_id.is_(None))
-    for pid, eid, amount, kind in q.yield_per(512):
-        values = group(pid, eid)
+    for pid, eid, amount, posted, kind in q.yield_per(512):
+        day = posted.isoformat() if columns else None
         if kind.value == "income":
-            values["bank_management_income_cents"] += amount
+            record(pid, eid, day, "bank_management_income_cents", amount)
         elif kind.value in ("expense", "cogs"):
-            values["bank_management_expense_cents"] -= amount
+            record(pid, eid, day, "bank_management_expense_cents", -amount)
         else:
-            values["bank_management_other_cents"] += amount
-        values["bank_management_net_cents"] += amount
+            record(pid, eid, day, "bank_management_other_cents", amount)
+        record(pid, eid, day, "bank_management_net_cents", amount)
 
     properties = reports._lookup(
         db, m.Property, (pid for pid, _ in buckets if pid is not None), m.Property.name
@@ -138,6 +143,12 @@ def summary(
     keys = sorted(buckets, key=lambda k: (k[0] is None, k[0] or 0, k[1] or 0))
     for values in buckets.values():
         totals.update(values)
+    if columns:
+        limit = columns.page_size(limit)
+    if for_export:
+        if not columns or offset or len(keys) * len(columns.ends) > 250000:
+            fail("export_bounds", "Choose a period and at most 250,000 property cells")
+        limit = len(keys)
     rows = []
     for pid, eid in keys[offset : offset + limit]:
         key = (pid, eid)
@@ -149,6 +160,11 @@ def summary(
                 entity_id=eid,
                 entity_ids=sorted(participants[key]),
                 **{k: buckets[key][k] for k in _FIELDS},
+                **(
+                    {"period_values": columns.values(buckets[key], key)}
+                    if columns
+                    else {}
+                ),
             )
         )
     return dict(
@@ -168,6 +184,7 @@ def summary(
         rows=rows,
         next_offset=offset + limit if offset + limit < len(keys) else None,
         totals={k: totals[k] for k in _FIELDS},
+        **(columns.metadata(totals) if columns else {}),
         notes=[
             "Totals cover every filtered row once, in USD cents. The two views regroup the same lines. A null property means no property was assigned, including general company activity.",
             "Rows require a period income, expense, bank movement or management allocation, or a deposit or last-month rent entry through the cutoff. Omitted properties may lack coverage.",

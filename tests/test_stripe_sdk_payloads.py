@@ -13,6 +13,7 @@ def test_webhook_and_poll_read_actual_sdk_objects(monkeypatch):
             "id": "cs_test",
             "amount_total": 1234,
             "payment_status": "paid",
+            "currency": "usd",
             "metadata": {"invoice_id": "7"},
         },
         "synthetic",
@@ -21,7 +22,9 @@ def test_webhook_and_poll_read_actual_sdk_objects(monkeypatch):
         {"type": "checkout.session.completed", "data": {"object": session}}, "synthetic"
     )
     monkeypatch.setattr(stripe.Webhook, "construct_event", lambda *args: event)
-    monkeypatch.setattr(stripe.checkout.Session, "retrieve", lambda *args: session)
+    monkeypatch.setattr(
+        stripe.checkout.Session, "retrieve", lambda *args, **kw: session
+    )
     provider = StripeProvider()
     settings = {"stripe_webhook_secret": "synthetic", "stripe_secret_key": "synthetic"}
     for result in (

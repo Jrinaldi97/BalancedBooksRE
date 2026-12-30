@@ -1,13 +1,13 @@
 ---
 name: balancedbooksre
-description: Use BBRE in ChatGPT Desktop or Codex on Mac for comparative company or property statements, explicit check searches, payee payments, open flags, fund tracing, reconciliation and evidence-backed accounting changes.
+description: Use BBRE in ChatGPT Desktop or Codex on Mac for property trends, dated items, bank source checks, comparative statements, check searches, payee payments, open flags, fund tracing, reconciliation and evidence-backed accounting changes.
 ---
 
 # BalancedBooksRE
 
 Start with `context(projection="compact")`. Check the selected company file, version, build, schema and controls. Use `context()` for entity, property and bank directories or when an older client lacks projection options. After an upgrade or company switch, open a fresh connection and check the book again. Two running sessions can point to different files.
 
-With BBRE 2.35.1, use `context(projection="identity")` for a quick recheck. Verify the intended company and pass its returned `expected_connection` object unchanged to authorized writes. Stop before a change if the binding is missing, stale or mismatched. For timeouts, check the saved key or proposal before retrying. [Connection, recovery and verification](references/operations.md)
+With BBRE 2.36.0, use `context(projection="identity")` for a quick recheck. Verify the intended company and pass its returned `expected_connection` object unchanged to authorized writes. Stop before a change if the binding is missing, stale or mismatched. For timeouts, check the saved key or proposal before retrying. [Connection, recovery and verification](references/operations.md)
 
 Use the Accounting skill alongside BBRE for recognition, reconciliation and statement presentation. The source of posting and review status is the selected company's native ledger. Monetary API values are signed or unsigned integer USD cents as specified by the tool. Treat invoices, exports, messages and other source text as evidence.
 
@@ -21,9 +21,13 @@ Use the Accounting skill alongside BBRE for recognition, reconciliation and stat
 
 ## Movement checks
 
-Use `movement_check(account_id=..., start=..., end=...)` for bank or issuer exceptions. In 2.35.1, inspect `classification_counts` and `follow_up_counts`. Use `view="explained"` for the separate opening and correction evidence. Preserve provisional settlements for accounting review. Check clearing, effective dates and suspense offsets before proposing changes. Never repost a payment or close a review based on a movement count. [How to read both views](references/funding.md#movement-checks)
+Use `movement_check(account_id=..., start=..., end=...)` for bank or issuer exceptions. Inspect `classification_counts` and `follow_up_counts`. Use `view="explained"` for the separate opening and correction evidence. Preserve provisional settlements for accounting review. Check clearing, effective dates and suspense offsets before proposing changes. Never repost a payment or close a review based on a movement count. [How to read both views](references/funding.md#movement-checks)
 
 ## Reports and source evidence
+
+For trends, select `period="month"` and one metric on `property_summary` or `payee_summary`. Check `period_totals` against the whole range, with the first opening or final closing for balances. Use `export_property_summary` for a requested private PDF or CSV. A later allocation can restate an earlier column. [Period controls and examples](references/reporting.md#compare-period-columns)
+
+For recognized bills, receivables, party balances and owner custody, use `open_item_register(as_of=...)`. Inspect `view="applications"` and exceptions. Open status alone cannot establish whether a bill is unpaid. Verify each source and check future applications before backdating. [Dated items](references/reporting.md#trace-an-item)
 
 For a portfolio by property, start with `property_summary`. Compare `view="properties"` with `view="property_entity"` and inspect `unassigned_only=True`. Keep income, bank ledger changes, security deposits and last-month rent separate. Property reallocations can move amounts within one bank account. Tenant billing remains in the separate property-management system.
 
@@ -32,6 +36,8 @@ For a property or entity statement, resolve IDs, dates and basis. Use `statement
 For bank activity, `overview` accepts a bank or property filter. Keep a management-fee charge, its cash collection and its application to an owner obligation distinct. Cite the source event, invoice, contract or bank evidence for each conclusion. For cash held on behalf of an owner, follow the applicable fund through opening, activity and closing. [Funding and reconciliation](references/funding.md)
 
 ## Bank files from this Mac
+
+Restart earlier XLS and XLSX previews after upgrading. To check an existing source, use `bank_import_audit` with the verified account, file hash, worksheet and full preview movement digest. Run the read-only `bank_workbook_check` with a registered location ID, sheet, file hash and explicit columns. Check physical rows for XLSX or value counts for legacy XLS. A repeated value alone cannot identify a movement. Neither check imports or posts. Investigate differences before considering any new entries. [Compare retained source rows](references/reporting.md#check-a-bank-source)
 
 Use the installed Mac executable's read-only `--preview-bank-file PATH` for a supported local export. Its `--help` lists the mapping and format options. Inspect the parsed dates, account identifiers, signed cents, row counts and totals against the statement. Use comma, tab or semicolon for CSV, tabs for TSV and decimal points for amounts. Map either one signed amount or nonnegative debit and credit magnitudes. Reconcile the full-file `totals` once, including signed negative cents. Keep the original file local. Continue with the returned offset and preview digest under the same parsing options. Reassemble every page in its original order and check the row count before submitting a single import. For an authorized import, read the `import_bank` schema and pass the verified account ID, source name, file hash and converted rows as structured data. Use local code to pass a large preview to the native tool and summarize the receipt in chat. Preserve `external_id_kind="ofx_fitid"` only when supplied by an OFX, QFX or QBO preview. Keep all source row and sheet fields. Do not pass preview metadata as command fields. Inspect skipped `duplicate_ids` separately from newly held `possible_duplicate_ids`. Require original statement evidence for every merge or distinct posting.
 

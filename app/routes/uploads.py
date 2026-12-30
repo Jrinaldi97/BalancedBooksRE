@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.routes._roles import require_admin
-from app.services import file_store, legacy_uploads
+from app.services import file_store, legacy_uploads, upload_limits
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 logger = logging.getLogger(__name__)
@@ -37,6 +37,29 @@ _LOGO_EXT_BY_TYPE = file_store.LOGO_TYPES
 _LOGO_MAX_BYTES = 5 * 1024 * 1024  # 5 MB — generous for a logo, blocks abuse
 
 
+def _validate_raster_logo(content: bytes, content_type: str) -> None:
+    """Check the encoded image and decode it before replacing a working logo.
+
+    WeasyPrint can enable Pillow's tolerance of truncated files. PNG verify()
+    also checks the chunks that a tolerant pixel decoder might skip.
+    """
+    formats = upload_limits.LOGO_IMAGE_FORMATS
+    try:
+        with upload_limits.open_image(content, formats) as image:
+            if image.format != content_type.split("/")[1].upper():
+                raise ValueError("Image type mismatch")
+            image.verify()
+        with upload_limits.open_image(content, formats) as image:
+            image.load()
+    except upload_limits.ImageTooLarge as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="The logo is damaged or has the wrong image type. Export it again.",
+        ) from exc
+
+
 @router.post("/logo")
 async def upload_logo(
     request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)
@@ -51,15 +74,21 @@ async def upload_logo(
             f"(got '{file.content_type or 'unknown'}').",
         )
 
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(content) > _LOGO_MAX_BYTES:
+    try:
+        content = await upload_limits.read_limited(file, _LOGO_MAX_BYTES)
+    except HTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        size = file.size or _LOGO_MAX_BYTES + 1
         raise HTTPException(
             status_code=400,
-            detail=f"Logo is too large ({len(content) // 1024} KB). "
+            detail=f"Logo is too large ({size // 1024} KB). "
             f"Maximum {_LOGO_MAX_BYTES // (1024 * 1024)} MB.",
-        )
+        ) from exc
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if content_type != "image/svg+xml":
+        await upload_limits.read_in_worker(_validate_raster_logo, content, content_type)
 
     row = file_store.replace_logo(db, content, content_type)
     db.commit()

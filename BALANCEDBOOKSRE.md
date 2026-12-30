@@ -4,7 +4,7 @@ An independently modified, single-user Mac fork of SlowBooks Pro 2026 for real-e
 
 ## Current Mac release
 
-[BBRE 2.35.1](docs/releases/2.35.1.md) and the matching [local plugin](plugins/bbre) use SQLite revision `bb0011`. This update changes read-only movement reporting. Upgrading from 2.35.0 requires no database migration. Reclaiming file space is a separate [verified copy operation](docs/portfolio-proof-storage.md). Keep a current backup of the books, settings, credentials and app before upgrading.
+[BBRE 2.36.0](docs/releases/2.36.0.md) and the matching [local plugin](plugins/bbre) use SQLite revision `bb0011`. This update adds period reports, source checks and a dated item register. Backdated applications must fit every later balance. Upgrading from 2.35.1 requires no database migration. Reclaiming file space is a separate [verified copy operation](docs/portfolio-proof-storage.md). Keep a current backup of the books, settings, credentials and app before upgrading.
 
 Start a fresh ChatGPT Desktop or Codex connection. Use `context(projection="compact")` to confirm the selected company and controls. Use `context(projection="identity")` for a quick recheck and the exact connection guard for writes. See [operation recovery](plugins/bbre/skills/balancedbooksre/references/operations.md) and the [reporting guide](plugins/bbre/skills/balancedbooksre/references/reporting.md).
 
@@ -55,6 +55,8 @@ On Mac, books, settings, credentials and database backups are under `~/Library/A
 Use Python 3.12 with `requirements.txt`, plus `pywebview` for the Mac window. Run `python balancedbooks_launcher.py`. `--data-dir` and `--port` isolate demonstration/test books. `--no-window` runs the local service without a window.
 
 From a clean checkout, run `python scripts/bbre_build_manifest.py --expected-sha "$(git rev-parse HEAD)"` before building the internal-use Mac bundle with PyInstaller and `packaging/macos/BalancedBooksRE.spec`. The local build is ad-hoc signed, not a publicly notarized release. Preserve LICENSE and attribution. Upstream modules remain in source; the portfolio navigation focuses on the new workflows.
+
+Use a clean standalone Python 3.12 environment for the Mac build. Some embedded interpreters depend on extra files from the host application. Check the packaged app with an isolated test company, a clean environment and a separate port. Exercise both the native statement export and an invoice PDF. The invoice renderer initializes a TLS context even for a local file. Verify native receipt scanning, the build manifest, the company binding and the MCP tool list before replacing an installed bundle. Run `packaging/macos/prepare_bundle.py` on the staging copy before signing, then check it with `packaging/macos/audit_bundle.py` and `codesign --verify --deep --strict`.
 
 Acceptance scenarios live in `tests/test_balancedbooks_portfolio.py`. They test accounting outcomes, immutable journals, idempotency, period locks, duplicate handling, property/custody dimensions, both reporting bases and group adjustments. Existing upstream tests are retained, with assertions updated for the intentional fork name/navigation changes.
 

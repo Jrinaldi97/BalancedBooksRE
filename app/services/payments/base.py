@@ -22,6 +22,27 @@ from typing import ClassVar, Literal, Mapping, Optional
 from app.models.invoices import Invoice
 
 
+def named_invoice(value) -> int | None:
+    """Parse a provider invoice ID without rounding or coercing booleans."""
+    if (
+        isinstance(value, str)
+        and 0 < len(value) <= 10
+        and value.isascii()
+        and value.isdecimal()
+    ):
+        value = int(value)
+    if type(value) is int and 0 < value <= 2**31 - 1:
+        return value
+    return None
+
+
+def captured_cents(value) -> Decimal | None:
+    """Stripe and Square report whole cents. The ledger stores Numeric(15,2)."""
+    if type(value) is int and 0 < value < 10**15:
+        return Decimal(value).scaleb(-2)
+    return None
+
+
 @dataclass
 class CheckoutSession:
     url: str  # customer redirect URL (provider-hosted page)
@@ -76,6 +97,12 @@ class PaymentProvider(ABC):
         The desktop-mode fallback: no webhook can reach 127.0.0.1, so the
         invoice page's "Check payment status" button lands here.
         """
+
+    def poll_for_invoice(
+        self, external_id: str, settings: Mapping[str, str], invoice_id: int
+    ) -> PaymentResult:
+        """Providers that capture during a poll can check the invoice first."""
+        return self.poll_status(external_id, settings)
 
     def refund(self, external_id: str, settings: Mapping[str, str]):
         raise NotImplementedError(

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.invoices import Invoice
 from app.services.payments import enabled_providers, get_provider, provider_settings
-from app.services.payments.recorder import record_provider_payment
+from app.services.payments.checkout import checkout_id, record_checkout, usd_checkout
 from app.services.settings_service import get_all_settings as get_settings
 from app.services.settings_service import redact_secrets
 
@@ -34,12 +34,8 @@ def _confirm_return_payment(db: Session, invoice: Invoice, provider_name: str) -
     is their recording path. Idempotent with the webhook (both key on the
     external id).
     """
-    external_id = None
-    if invoice.checkout_provider == provider_name:
-        external_id = invoice.checkout_external_id
-    if provider_name == "stripe" and not external_id:
-        external_id = invoice.stripe_checkout_session_id
-    if not external_id:
+    external_id = checkout_id(invoice, provider_name)
+    if not external_id or not usd_checkout(db, invoice):
         return False
     try:
         provider = get_provider(provider_name)
@@ -49,22 +45,21 @@ def _confirm_return_payment(db: Session, invoice: Invoice, provider_name: str) -
     if not provider.is_configured(settings):
         return False
     try:
-        result = provider.poll_status(external_id, settings)
+        result = provider.poll_for_invoice(external_id, settings, invoice.id)
     except Exception:
         # Provider unreachable — don't block the page; the webhook or a
         # later "Check payment status" poll will record it.
         return False
     if result.status == "paid" and result.amount is not None:
-        record_provider_payment(
+        status = record_checkout(
             db,
-            provider.name,
-            provider.display_name,
-            result.invoice_id or invoice.id,
-            result.external_id,
-            result.amount,
+            provider,
+            result,
+            expected_invoice_id=invoice.id,
+            expected_external_id=external_id,
         )
         db.refresh(invoice)
-        return True
+        return status in ("payment_recorded", "already_processed")
     return False
 
 

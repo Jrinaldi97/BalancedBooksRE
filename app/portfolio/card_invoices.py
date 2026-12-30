@@ -117,6 +117,9 @@ def prepare_invoice(db, component, issuer_date, actor):
                 "invoice_overpayment",
                 "Card payment exceeds this invoice's dated payable capacity",
             )
+        svc.check_application(
+            db, item, issuer_date, component["amount_cents"], code="invoice_overpayment"
+        )
         event_ids = []
     else:
         if invoice["expected_invoice_digest"] is not None:

@@ -1,7 +1,6 @@
 # ============================================================================
 # Stripe provider — wraps the official `stripe` SDK behind PaymentProvider.
-# Moved from app/services/stripe_service.py in the provider-abstraction
-# refactor; the SDK calls are unchanged.
+# Pass credentials with each SDK call, never via process-wide defaults.
 # ============================================================================
 
 from decimal import Decimal
@@ -10,7 +9,13 @@ from typing import Mapping, Optional
 import stripe
 
 from app.models.invoices import Invoice
-from app.services.payments.base import CheckoutSession, PaymentProvider, PaymentResult
+from app.services.payments.base import (
+    CheckoutSession,
+    PaymentProvider,
+    PaymentResult,
+    captured_cents,
+    named_invoice,
+)
 from app.services.donor_documents import document_label
 from app.services.terminology import document_reference, terms_for
 
@@ -37,6 +42,34 @@ def _plain(obj):
     return obj
 
 
+def _paid_session(session):
+    """Both a webhook and a poll need a paid USD checkout with our metadata."""
+    session_id = session.get("id")
+    metadata = session.get("metadata")
+    invoice_id = (
+        named_invoice(metadata.get("invoice_id"))
+        if isinstance(metadata, dict)
+        else None
+    )
+    amount = captured_cents(session.get("amount_total"))
+    if (
+        session.get("payment_status") != "paid"
+        or session.get("currency") not in ("usd", "USD")
+        or not isinstance(session_id, str)
+        or not session_id
+        or invoice_id is None
+        or amount is None
+    ):
+        return None
+    return PaymentResult(
+        status="paid",
+        external_id=session_id,
+        amount=amount,
+        invoice_id=invoice_id,
+        raw=session,
+    )
+
+
 class StripeProvider(PaymentProvider):
     name = "stripe"
     display_name = "Stripe"
@@ -57,7 +90,6 @@ class StripeProvider(PaymentProvider):
         # what the payer sees on the hosted page; the ids and metadata
         # the webhook resolves by are untouched
         terms = terms_for(settings)
-        stripe.api_key = settings["stripe_secret_key"]
         amount_cents = int(Decimal(str(invoice.balance_due)) * 100)
 
         customer_email = None
@@ -65,6 +97,7 @@ class StripeProvider(PaymentProvider):
             customer_email = invoice.customer.email
 
         session = stripe.checkout.Session.create(
+            api_key=settings["stripe_secret_key"],
             payment_method_types=["card"],
             mode="payment",
             line_items=[
@@ -104,35 +137,33 @@ class StripeProvider(PaymentProvider):
         except Exception as exc:
             raise ValueError("Invalid webhook signature") from exc
 
-        if event["type"] != "checkout.session.completed":
+        event = _plain(event)
+        if (
+            not isinstance(event, dict)
+            or event.get("type") != "checkout.session.completed"
+        ):
             return None
-
-        session = _plain(event["data"]["object"])
-        amount_cents = session.get("amount_total") or 0
-        return PaymentResult(
-            status="paid",
-            external_id=session["id"],
-            amount=Decimal(amount_cents) / Decimal("100"),
-            invoice_id=int(session["metadata"]["invoice_id"]),
-            raw=dict(session),
-        )
+        data = event.get("data")
+        session = data.get("object") if isinstance(data, dict) else None
+        return _paid_session(session) if isinstance(session, dict) else None
 
     def poll_status(
         self, external_id: str, settings: Mapping[str, str]
     ) -> PaymentResult:
-        stripe.api_key = settings["stripe_secret_key"]
-        session = _plain(stripe.checkout.Session.retrieve(external_id))
-        paid = session.get("payment_status") == "paid"
+        session = _plain(
+            stripe.checkout.Session.retrieve(
+                external_id, api_key=settings["stripe_secret_key"]
+            )
+        )
+        if not isinstance(session, dict) or session.get("id") != external_id:
+            return PaymentResult(status="unknown", external_id=external_id)
+        if session.get("payment_status") == "paid":
+            return _paid_session(session) or PaymentResult(
+                status="unknown", external_id=external_id, raw=session
+            )
         cancelled = session.get("status") == "expired"
-        amount_cents = session.get("amount_total") or 0
-        invoice_id = None
-        metadata = session.get("metadata") or {}
-        if metadata.get("invoice_id"):
-            invoice_id = int(metadata["invoice_id"])
         return PaymentResult(
-            status="paid" if paid else ("cancelled" if cancelled else "pending"),
+            status="cancelled" if cancelled else "pending",
             external_id=external_id,
-            amount=Decimal(amount_cents) / Decimal("100") if paid else None,
-            invoice_id=invoice_id,
-            raw=dict(session),
+            raw=session,
         )

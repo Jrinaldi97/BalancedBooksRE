@@ -201,6 +201,7 @@ def test_ambiguous_headers_missing_mapping_and_subcent_values_fail():
         (True, None, "invalid_cell"),
         (1.001, None, "invalid_amount"),
         (60, "YYYY-MM-DD", "invalid_date"),
+        (2958466, "YYYY-MM-DD", "invalid_date"),
     ],
 )
 def test_xls_invalid_typed_cells_fail(value, style, code):

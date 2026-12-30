@@ -5,6 +5,10 @@ Notable changes between releases. Format roughly follows
 used during development is captured here so the README can stay focused
 on what the software does, not on what sprint shipped what.
 
+## BalancedBooksRE 2.36.0 — December 30, 2026
+
+The [Mac app and BBRE plugin](docs/releases/2.36.0.md) add property and payee columns by period, local property PDF and CSV exports, source comparisons and a dated item register. XLSX previews use actual rows even when a workbook misstates its size. Registered legacy XLS checks compare repeated movements by count and show possible overlap across exports. Backdated settlements and returns check all affected closing balances. The release adapts selected SlowBooks Pro fixes through 2.34.2 and keeps SQLite revision `bb0011`.
+
 ## BalancedBooksRE 2.35.1 — December 28, 2026
 
 The [Mac app and BBRE plugin](docs/releases/2.35.1.md) show supporting evidence for paired card corrections and opening balances. Provisional noncash card settlements remain separate accounting exceptions. The read-only report preserves original postings, review status and SQLite revision `bb0011`. Late page loads can no longer replace a newer screen or its portfolio context.

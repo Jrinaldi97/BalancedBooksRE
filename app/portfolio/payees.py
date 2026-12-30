@@ -654,14 +654,45 @@ def directory(
     )
 
 
-def summary(db, entity_id, account_id, start, end, status, offset, limit, expected):
+def summary(
+    db,
+    entity_id,
+    account_id,
+    start,
+    end,
+    status,
+    offset,
+    limit,
+    expected,
+    *,
+    period=None,
+    metric=None,
+    payee_id=None,
+):
     """Group known IDs, literal unverified source labels and unidentified amounts separately."""
     from app.portfolio.service import fail
+    from app.portfolio.periods import Columns
 
     stamp = _stamp(db, offset, expected)
     if start and end and start > end:
         fail("payee_dates", "Choose an ordered date range")
-    q, classification = _observation_query(db, match_status=status)
+    if metric is not None and period is None:
+        fail("period", "Choose a period for the selected measure")
+    measures = ("observations", "incoming_cents", "outgoing_cents")
+    columns = (
+        Columns(
+            start,
+            end,
+            period,
+            metric if metric is not None else "outgoing_cents",
+            measures,
+        )
+        if period is not None
+        else None
+    )
+    q, classification = _observation_query(
+        db, match_status=status, match_payee_id=payee_id
+    )
     if entity_id:
         q = q.filter(Scope.entity_id == entity_id)
     if account_id:
@@ -671,7 +702,7 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
     if end:
         q = q.filter(Observation.date <= end)
     groups = {}
-    for oid, description, amount, holder, role, pid, name, legal, identity in (
+    for oid, description, amount, holder, role, pid, name, legal, identity, posted in (
         q.with_entities(
             Observation.id,
             Observation.description,
@@ -682,6 +713,7 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
             Profile.display_name,
             Profile.legal_name,
             classification.label("status"),
+            Observation.date,
         )
         .order_by(Observation.id)
         .yield_per(500)
@@ -707,14 +739,33 @@ def summary(db, entity_id, account_id, start, end, status, offset, limit, expect
             )
         item = groups[key]
         item["observations"] += 1
-        item["incoming_cents" if amount > 0 else "outgoing_cents"] += abs(amount)
+        field = "incoming_cents" if amount > 0 else "outgoing_cents"
+        item[field] += abs(amount)
+        if columns:
+            day = posted.isoformat()
+            columns.add(key, day, "observations", 1)
+            columns.add(key, day, field, abs(amount))
     ordered = sorted(
         groups.values(), key=lambda r: (-r["observations"], r["sample_observation_id"])
     )
+    extra = {}
+    if columns:
+        limit = columns.page_size(limit)
+        totals = {name: sum(g[name] for g in ordered) for name in measures}
+        extra = dict(totals=totals, **columns.metadata(totals))
+        for group in ordered[offset : offset + limit]:
+            key = (
+                group["entity_id"],
+                group["status"],
+                group["payee_id"],
+                group["statement_name"],
+            )
+            group["period_values"] = columns.values(group, key)
     return dict(
+        **extra,
         book_digest=stamp,
         group_count=len(ordered),
         groups=ordered[offset : offset + limit],
         next_offset=offset + limit if len(ordered) > offset + limit else None,
-        scope="By account holder and identity status. Unresolved groups share only a statement label or lack one. Transfers include each observed leg. These are not expense or income totals.",
+        scope="Nonzero imported or posted bank and card observations by holder and current payee assignment. Excludes pending, declined, duplicate and held rows. Unresolved groups share only a statement label or lack one. Transfers include each observed leg. These are not expense or income totals.",
     )

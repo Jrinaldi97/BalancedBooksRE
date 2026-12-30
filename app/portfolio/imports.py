@@ -8,7 +8,7 @@ import json
 import re
 from datetime import datetime, date
 from decimal import Decimal
-from app.portfolio.service import fail, Problem
+from app.portfolio.service import fail
 
 
 def _delimited_reader(text, *, tsv):
@@ -83,6 +83,15 @@ def _money(value, row_number):
     return int(number * 100)
 
 
+def bank_text(value):
+    """Preserve a numeric zero in an identifier or narrative, including BIFF 0.0."""
+    if value is None:
+        return ""
+    if type(value) in (int, float) and value == 0:
+        return "0"
+    return str(value)
+
+
 def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
     if len(content) > 25 * 1024 * 1024:
         fail("file_size", "Bank import limit is 25 MB per file")
@@ -130,77 +139,10 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
         rows = [dict(zip([str(h or "") for h in headers], row)) for row in raw_rows[1:]]
         physical_rows = list(range(2, len(rows) + 2))
     elif filename.lower().endswith(".xlsx"):
-        from openpyxl import load_workbook
+        from app.portfolio.bank_workbook import xlsx_rows
 
-        if not content.startswith(b"PK\x03\x04"):
-            fail("file_type", "The .xlsx filename must contain an XLSX ZIP workbook")
-        from zipfile import BadZipFile, ZipFile
-        from openpyxl.utils.exceptions import InvalidFileException
-
-        try:
-            with ZipFile(io.BytesIO(content)) as archive:
-                if (
-                    sum(item.file_size for item in archive.infolist())
-                    > 100 * 1024 * 1024
-                ):
-                    fail("file_size", "Split workbooks larger than 100 MB uncompressed")
-                if any(item.flag_bits & 1 for item in archive.infolist()):
-                    fail("encrypted_workbook", "Export unencrypted workbook values")
-            book = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
-        except Problem:
-            raise
-        except (
-            BadZipFile,
-            InvalidFileException,
-            KeyError,
-            ValueError,
-            OSError,
-            SyntaxError,
-        ):
-            fail("invalid_workbook", "The XLSX workbook is corrupt or unsupported")
-        try:
-            if sheet is None and len(book.sheetnames) != 1:
-                fail(
-                    "sheet_required",
-                    "Select an explicit sheet from a multi-sheet export",
-                )
-            ws = book[sheet] if sheet else book.active
-            iterator = ws.iter_rows(values_only=True)
-            headers = next(iterator, None)
-            if not headers:
-                fail("empty_file", "Spreadsheet has no header row")
-            rows = []
-            for row in iterator:
-                if len(rows) >= 20000:
-                    fail(
-                        "row_limit",
-                        "Split exports into files of at most 20,000 data rows",
-                    )
-                if any(
-                    isinstance(value, str) and value.startswith("=") for value in row
-                ):
-                    fail(
-                        "formula_cell", "XLSX contains formulas; export values instead"
-                    )
-                rows.append(dict(zip([str(h or "") for h in headers], row)))
-            physical_rows = list(range(2, len(rows) + 2))
-            source_sheet = ws.title
-        except Problem:
-            raise
-        except (
-            BadZipFile,
-            InvalidFileException,
-            KeyError,
-            ValueError,
-            OSError,
-            SyntaxError,
-        ):
-            fail(
-                "invalid_workbook",
-                "The XLSX workbook is corrupt or has no selected sheet",
-            )
-        finally:
-            book.close()
+        source_sheet, headers, rows = xlsx_rows(content, sheet)
+        physical_rows = range(2, len(rows) + 2)
     elif filename.lower().endswith((".csv", ".tsv")):
         if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             try:
@@ -321,7 +263,7 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
             seen_ids.add(external_id)
         else:
             external_id = None
-        rail = str(cell("payment_rail") or "").strip() or None
+        rail = bank_text(cell("payment_rail")).strip() or None
         if rail is not None:
             from app.portfolio.payment_rails import PAYMENT_RAILS
 
@@ -337,8 +279,8 @@ def parse_bank(content, filename, mapping, date_format="%Y-%m-%d", sheet=None):
                 "source_sheet": source_sheet,
                 "date": day.isoformat(),
                 "amount_cents": amount,
-                "description": str(cell("description") or ""),
-                "reference": str(cell("reference") or ""),
+                "description": bank_text(cell("description")),
+                "reference": bank_text(cell("reference")),
                 "external_id": external_id,
             }
         )
@@ -418,6 +360,10 @@ def preview_bank_file(
     # A workbook may contain several sheets with identical bytes and distinct
     # activity. The same CSV can also be normalized under different mappings.
     settings = [packet["source_sha256"], path.name, mapping, date_format, sheet]
+    # Earlier readers could omit worksheet rows or lose numeric-zero
+    # references. Never mix pages across versions. File identity is stable.
+    if path.name.lower().endswith((".xls", ".xlsx")):
+        settings.append("bank-workbook-v2")
     preview_digest = hashlib.sha256(
         json.dumps(settings, sort_keys=True).encode()
     ).hexdigest()
@@ -429,19 +375,18 @@ def preview_bank_file(
             "Continue with the first page's preview digest, source file and parsing options",
         )
     rows = packet["rows"]
+    from app.portfolio.bank_sources import amount_controls, movement_digest, row_digest
+
     amounts = [row["amount_cents"] for row in rows]
+    row_hashes = [row_digest(row) for row in rows]
     return {
         **packet,
         "rows": rows[offset : offset + limit],
         "offset": offset,
         "preview_digest": preview_digest,
         "row_count": len(rows),
-        "totals": {
-            "positive_rows": sum(n > 0 for n in amounts),
-            "negative_rows": sum(n < 0 for n in amounts),
-            "positive_cents": sum(n for n in amounts if n > 0),
-            "negative_cents": sum(n for n in amounts if n < 0),
-            "net_cents": sum(amounts),
-        },
+        "totals": amount_controls(amounts),
+        "movement_digest": movement_digest(row_hashes),
+        "row_digests": row_hashes[offset : offset + limit],
         "next_offset": offset + limit if offset + limit < len(rows) else None,
     }

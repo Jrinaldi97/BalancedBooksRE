@@ -303,6 +303,11 @@ def _parse_tesseract_tsv(tsv: str):
     return "\n".join(lines), words
 
 
+# The most a small page image is enlarged by before reading (an image 113
+# pixels tall or more gets the factor it always did).
+MAX_UPSCALE_FACTOR = 16
+
+
 def preprocess_page(data: bytes):
     """Full-page enhancement before tesseract: grayscale -> upscale toward
     ~1800px height -> autocontrast -> binarize. Returns (png_bytes, factor)
@@ -314,24 +319,37 @@ def preprocess_page(data: bytes):
     platform-native engines handle photographic input themselves. Falls
     back to the raw bytes on any decode problem (tesseract then reports
     its own error).
+
+    An image with more pixels than upload_limits.MAX_IMAGE_PIXELS is not
+    decoded and not handed on: OCRRuntimeError says so. The enlargement is
+    held to MAX_UPSCALE_FACTOR and upload_limits.MAX_ENLARGED_PIXELS, so a
+    small or oddly shaped image is enlarged less, never refused.
     """
+    from app.services import upload_limits
+
     try:
         import io as _io
 
         from PIL import Image, ImageOps
 
-        img = Image.open(_io.BytesIO(data))
-        img.load()
-        img = ImageOps.exif_transpose(img).convert("L")
+        # Avoid a second full-size color copy of an upright phone photo.
+        with upload_limits.open_image(data, upload_limits.SCAN_IMAGE_FORMATS) as source:
+            ImageOps.exif_transpose(source, in_place=True)
+            img = source.convert("L")
         factor = 1
         if img.height < 1800:
-            factor = max(1, round(1800 / img.height))
+            factor = upload_limits.enlargement(
+                img.width, img.height, round(1800 / img.height), MAX_UPSCALE_FACTOR
+            )
+        if factor > 1:
             img = img.resize((img.width * factor, img.height * factor), Image.LANCZOS)
         img = ImageOps.autocontrast(img, cutoff=1)
         img = img.point(lambda p: 255 if p > 140 else 0)
         out = _io.BytesIO()
         img.save(out, format="PNG")
         return out.getvalue(), factor
+    except upload_limits.ImageTooLarge as exc:
+        raise OCRRuntimeError(str(exc)) from exc
     except Exception:
         return data, 1
 
@@ -653,6 +671,41 @@ def parse_tax(text: str) -> tuple[Optional[str], Optional[str]]:
                 # "SR 6% 69.15 4.18" — tax is always smaller than its base
                 tax = _smallest(amounts) if amounts else None
     return tax, subtotal
+
+
+# Vision can read the printed word "Tax" with Cyrillic lookalikes. Keep the
+# evidence unchanged. Only offer an actual printed dollar amount for review.
+_VISION_TAX = re.compile(
+    r"([T\u0422][A\u0410][X\u0425])"
+    r"(?:\s*\(\s*[0-9]{1,3}(?:\.[0-9]{1,4})?\s*%\s*\))?\s*"
+    r"\$\s*([0-9]{1,9}\.[0-9]{2})",
+    re.IGNORECASE,
+)
+
+
+def vision_tax_candidate(text, extracted):
+    """Never infer tax from a difference or replace an existing reading."""
+    if (
+        extracted["tax"] is not None
+        or not extracted["subtotal"]
+        or not extracted["total"]
+        or extracted["total_confidence"] != "high"
+        or _TAX_ANCHOR_RE.search(text)
+    ):
+        return None
+    candidates = [
+        m.group(2)
+        for line in text.splitlines()
+        if (m := _VISION_TAX.fullmatch(line.strip())) and not m.group(1).isascii()
+    ]
+    if len(candidates) != 1:
+        return None
+    amount = Decimal(candidates[0])
+    if amount > 0 and Decimal(extracted["subtotal"]) + amount == Decimal(
+        extracted["total"]
+    ):
+        return candidates[0]
+    return None
 
 
 def _looks_like_words(line: str) -> bool:

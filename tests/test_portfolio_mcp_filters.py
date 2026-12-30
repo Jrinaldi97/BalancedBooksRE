@@ -47,6 +47,44 @@ from app.portfolio import mcp_server
         ("storage_diagnostics", {}, "GET", "/storage-diagnostics"),
         ("payee_register", {"payee_id": 1}, "GET", "/payee-register"),
         ("payee_summary", {"account_id": 3}, "GET", "/payee-summary"),
+        (
+            "bank_import_audit",
+            {"account_id": 3, "unsheeted_only": True},
+            "GET",
+            "/bank-import-audit",
+        ),
+        (
+            "bank_workbook_check",
+            {
+                "account_id": 3,
+                "source_sha256": "a" * 64,
+                "location_id": 12,
+                "amount_column": "Amount",
+                "date_column": "Date",
+                "expected_book_digest": "digest",
+            },
+            "GET",
+            "/bank-workbook-check",
+        ),
+        (
+            "open_item_register",
+            {"as_of": "2026-12-31", "item_id": 2, "view": "applications"},
+            "GET",
+            "/open-item-register",
+        ),
+        (
+            "export_property_summary",
+            {
+                "start": "2026-01-01",
+                "end": "2026-12-31",
+                "period": "year",
+                "metric": "net_income_cents",
+                "file_format": "csv",
+                "expected_book_digest": "digest",
+            },
+            "POST",
+            "/property-summary/export",
+        ),
         ("payee_directory", {"search": "Tools"}, "GET", "/payee-directory"),
         ("bank_accounts", {"entity_id": 1}, "GET", "/bank-accounts"),
         ("card_state", {"card_id": 9, "as_of": "2026-01-31"}, "GET", "/cards/9/state"),
@@ -68,6 +106,13 @@ def test_new_native_tools_reach_intentional_backend_routes(
         assert (captured["params"] if method == "GET" else captured["body"])[
             "key"
         ] == args["key"]
+    if tool in {
+        "bank_import_audit",
+        "bank_workbook_check",
+        "open_item_register",
+        "export_property_summary",
+    }:
+        assert args.items() <= captured["params"].items()
     if tool == "card_state":
         assert captured["params"] == {"as_of": "2026-01-31"}
 

@@ -13,16 +13,17 @@ macbase1 NEW-14): its address is /api/uploads/logo/<id>.
 import io
 
 from app.services import storage
+from tests.upload_images import PNG, PNG_URI, raster
 
 
 def test_the_pdf_logo_is_the_logo_kept_in_the_company_database(client):
     from app.services import pdf_service
 
-    path = _post(client, b"\x89PNG\r\n\x1a\n", "image/png").json()["path"]
+    path = _post(client, PNG, "image/png").json()["path"]
 
     result = pdf_service._company_logo_data_uri({"company_logo_path": path})
 
-    assert result == "data:image/png;base64,iVBORw0KGgo="
+    assert result == PNG_URI
 
 
 def _nothing_written_to_disk():
@@ -40,13 +41,13 @@ def _post(client, content, content_type, filename="logo.png"):
 
 
 def test_png_upload_accepted(client, seed_accounts):
-    r = _post(client, b"\x89PNG\r\n\x1a\n", "image/png", "logo.png")
+    r = _post(client, PNG, "image/png", "logo.png")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["path"].startswith("/api/uploads/logo/")
     served = client.get(body["path"])
     assert served.headers["content-type"] == "image/png"
-    assert served.content == b"\x89PNG\r\n\x1a\n"
+    assert served.content == PNG
     assert _nothing_written_to_disk()
 
 
@@ -61,7 +62,7 @@ def test_svg_upload_now_accepted(client, seed_accounts):
 
 
 def test_webp_upload_accepted(client, seed_accounts):
-    r = _post(client, b"RIFF\x00\x00\x00\x00WEBP", "image/webp", "logo.webp")
+    r = _post(client, raster(fmt="WEBP"), "image/webp", "logo.webp")
     assert r.status_code == 200, r.text
     assert client.get(r.json()["path"]).headers["content-type"] == "image/webp"
 
@@ -74,7 +75,7 @@ def test_extension_derives_from_content_type_not_filename(
     content-type the framework verified, not the user-supplied filename."""
     from app.models.stored_files import StoredFile
 
-    r = _post(client, b"\x89PNG\r\n\x1a\n", "image/png", "logo.exe")
+    r = _post(client, PNG, "image/png", "logo.exe")
     assert r.status_code == 200, r.text
     file_id = int(r.json()["path"].rsplit("/", 1)[1])
     stored = db_session.get(StoredFile, file_id)
@@ -94,7 +95,7 @@ def test_disallowed_mime_rejected_with_clear_message(client, seed_accounts):
 
 def test_oversize_rejected(client, seed_accounts):
     # Just over the 5 MB cap
-    payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024 + 1)
+    payload = PNG + b"\x00" * (5 * 1024 * 1024 + 1)
     r = _post(client, payload, "image/png", "huge.png")
     assert r.status_code == 400
     assert "too large" in r.json()["detail"].lower()

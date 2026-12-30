@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Literal
 from app.portfolio.private_files import private_text
+from app.portfolio.periods import Period, PropertyMetric, PayeeMetric
 from app.portfolio.workflows import Workflow
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -378,7 +379,11 @@ async def request(method, path, params=None, body=None):
                 recovery = "Retrieve operation_status for the same key. Wait for running work. Resume only when marked resumable. Never submit a new key to recover an uncertain outcome."
             elif mutation and path == "/proposals":
                 recovery = "A preview may have been saved. Retrying the same preview body does not post accounting."
-            elif mutation and path in ("/statement-pack/export", "/review-workbook"):
+            elif mutation and path in (
+                "/statement-pack/export",
+                "/review-workbook",
+                "/property-summary/export",
+            ):
                 recovery = "The export may already exist. Check the local BBRE Exports folder before saving again. A retry can create another file."
             else:
                 recovery = "Retry this read after checking the local application."
@@ -1089,8 +1094,11 @@ async def payee_summary(
     offset: int = 0,
     limit: int = 50,
     expected_book_digest: str | None = None,
+    period: Period | None = None,
+    metric: PayeeMetric | None = None,
+    payee_id: int | None = None,
 ) -> dict:
-    """Count and total money to/from each payee by account holder. Unresolved statement labels are leads, never confirmed identities. Page largest counts first."""
+    """Count and total money to/from each payee by account holder. Unresolved statement labels are leads, never confirmed identities. Filter by payee_id or status. With start and end, request period columns (default metric outgoing_cents, positive magnitudes). Transfers count both legs. Use next_offset and book_digest."""
     return await request(
         "GET",
         "/payee-summary",
@@ -1110,11 +1118,33 @@ async def property_summary(
     offset: int = 0,
     limit: int = 50,
     expected_book_digest: str | None = None,
+    period: Period | None = None,
+    metric: PropertyMetric | None = None,
 ) -> dict:
-    """Group earnings, management allocations, bank ledger changes and deposit and last-month rent liabilities by property or property and entity. Bank ledger changes include internal property reallocations. A null property includes general activity. Not a tenant rent roll. Continue with next_offset and book_digest."""
+    """Group earnings, management allocations, bank ledger changes and deposit and last-month rent liabilities by property or property and entity. Bank ledger changes include internal property reallocations. A null property includes general activity. For calendar columns set period and one metric (default net_income_cents). Read period_values against periods at the report end cutoff. Never sum opening or closing balances. Continue with next_offset and book_digest."""
     return await request(
         "GET",
         "/property-summary",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def bank_import_audit(
+    account_id: int | None = None,
+    source_sha256: str | None = None,
+    source_sheet: str | None = None,
+    unsheeted_only: bool = False,
+    expected_movement_digest: str | None = None,
+    view: Literal["sources", "rows"] = "sources",
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Inventory stored bank/card sources. Pass account_id, source_sha256, exact sheet if present and the complete local preview's movement_digest as expected_movement_digest. For rows with a null sheet use unsheeted_only. Use view=rows to trace differences. Held and duplicate rows count. This does not establish posting or authorize import. Page with next_offset and book_digest."""
+    return await request(
+        "GET",
+        "/bank-import-audit",
         params={k: v for k, v in locals().items() if v is not None},
     )
 
@@ -1238,6 +1268,28 @@ async def statement_activity(
 
 
 @mcp.tool(annotations=EXPORT)
+async def export_property_summary(
+    start: str,
+    end: str,
+    period: Period,
+    metric: PropertyMetric,
+    expected_book_digest: str,
+    file_format: Literal["csv", "pdf"],
+    basis: Literal["accrual", "modified_cash_bank_posting"] = "accrual",
+    entity_id: int | None = None,
+    property_id: int | None = None,
+    view: Literal["properties", "property_entity"] = "properties",
+    unassigned_only: bool = False,
+) -> dict:
+    """Save all rows of a reviewed property_summary as a private local period PDF in USD or CSV in integer cents. Repeat the dates, filters, measure, basis and book digest. Returns a path and SHA-256. Does not post or save a report run."""
+    return await request(
+        "POST",
+        "/property-summary/export",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=EXPORT)
 async def export_statement_pack(
     start: str,
     end: str,
@@ -1253,6 +1305,65 @@ async def export_statement_pack(
     """Create a private local PDF with statement lines or detailed CSV in BBRE Exports. Supply the reviewed statement_pack book_digest. Returns a new file path and SHA-256. No ledger changes."""
     return await request(
         "POST", "/statement-pack/export", params=_report_params(locals())
+    )
+
+
+@mcp.tool(annotations=READ)
+async def open_item_register(
+    as_of: str,
+    start: str | None = None,
+    end: str | None = None,
+    entity_id: int | None = None,
+    property_id: int | None = None,
+    item_id: int | None = None,
+    kind: (
+        Literal[
+            "income",
+            "expense",
+            "asset",
+            "party_receivable",
+            "party_payable",
+            "owner_custody",
+        ]
+        | None
+    ) = None,
+    status: Literal["open", "applied", "exception"] | None = None,
+    view: Literal["items", "applications"] = "items",
+    offset: int = 0,
+    limit: int = 50,
+    expected_book_digest: str | None = None,
+) -> dict:
+    """Read native items recognized from start to end and signed applications through as_of. Omit start for earlier items. Open and applied describe application amounts only. Inspect exceptions and source evidence before inferring payment. Continue with book_digest."""
+    return await request(
+        "GET",
+        "/open-item-register",
+        params={k: v for k, v in locals().items() if v is not None},
+    )
+
+
+@mcp.tool(annotations=READ)
+async def bank_workbook_check(
+    account_id: int,
+    location_id: int,
+    source_sha256: str,
+    date_column: str,
+    expected_book_digest: str,
+    source_sheet: str | None = None,
+    description_column: str | None = None,
+    reference_column: str | None = None,
+    amount_column: str | None = None,
+    debit_column: str | None = None,
+    credit_column: str | None = None,
+    header_row: int = 1,
+    view: Literal["exceptions", "all"] = "exceptions",
+    offset: int = 0,
+    limit: int = 50,
+) -> dict:
+    """Compare a registered XLSX by physical row or XLS by value counts with bank_import_audit IDs, hash, sheet and digest. Give exact headers for a native date or YYYY-MM-DD string and either signed amount or both debit and credit. Omit sheet only for unsheeted single-sheet XLS. XLS can also compare description and reference, checking other-source overlap with both mapped. Counts cannot prove identity. No import or posting."""
+    return await request(
+        "GET",
+        "/bank-workbook-check",
+        params={k: v for k, v in locals().items() if v is not None},
     )
 
 

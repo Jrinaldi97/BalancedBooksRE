@@ -82,6 +82,9 @@ def xls_rows(content, sheet=None):
                 fail(
                     "row_limit", "Split exports into files of at most 20,000 data rows"
                 )
+            if selected.nrows * selected.ncols > 2_500_000:
+                fail("file_size", "Too many XLS cells. Split the export")
+            text_chars = 0
             rows = []
             for number in range(selected.nrows):
                 row = []
@@ -97,7 +100,13 @@ def xls_rows(content, sheet=None):
                                 "invalid_date",
                                 "XLS contains the nonexistent Excel date 1900-02-29",
                             )
-                        value = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                        try:
+                            value = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                        except (OverflowError, ValueError) as exc:
+                            raise Problem(
+                                "invalid_date",
+                                f"XLS row {number + 1} has an out-of-range date",
+                            ) from exc
                         if value.time().isoformat() != "00:00:00":
                             fail(
                                 "invalid_date",
@@ -105,6 +114,10 @@ def xls_rows(content, sheet=None):
                             )
                         row.append(value.date())
                     else:
+                        if isinstance(cell.value, str):
+                            text_chars += len(cell.value)
+                            if text_chars > 25 * 1024 * 1024:
+                                fail("file_size", "Too much XLS text. Split the export")
                         row.append(cell.value)
                 rows.append(row)
             return selected.name, rows

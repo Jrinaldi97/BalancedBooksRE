@@ -5,9 +5,7 @@ render helper attaches the logo, each template's header shows it."""
 import pytest
 
 from app.services import pdf_service
-
-PNG = b"\x89PNG\r\n\x1a\n"
-DATA_URI = "data:image/png;base64,iVBORw0KGgo="
+from tests.upload_images import PNG, PNG_URI as DATA_URI
 
 
 @pytest.fixture

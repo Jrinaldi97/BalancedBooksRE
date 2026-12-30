@@ -15,6 +15,10 @@ from app.portfolio.service import fail, get, scope, values, digest
 
 
 def local_source(locator, verify=False):
+    return _local_source(locator, verify)
+
+
+def _local_source(locator, verify, *, capture=None, limit=128 * 1024 * 1024):
     """Inspect only a registered local regular file; never fetch arbitrary URLs."""
     parsed = urlsplit(locator)
     if parsed.scheme not in ("", "file") or parsed.netloc not in ("", "localhost"):
@@ -36,7 +40,7 @@ def local_source(locator, verify=False):
                 "size_bytes": before.st_size,
                 "bytes_verified": False,
             }
-        if before.st_size > 128 * 1024 * 1024:
+        if before.st_size > limit:
             return {
                 "status": "verification_size_limit",
                 "size_bytes": before.st_size,
@@ -45,9 +49,11 @@ def local_source(locator, verify=False):
         hashed, size = hashlib.sha256(), 0
         while block := os.read(descriptor, 1024 * 1024):
             size += len(block)
-            if size > 128 * 1024 * 1024:
+            if size > limit:
                 return {"status": "verification_size_limit", "bytes_verified": False}
             hashed.update(block)
+            if capture is not None:
+                capture.extend(block)
         after = os.fstat(descriptor)
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size,

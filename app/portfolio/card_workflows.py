@@ -742,6 +742,9 @@ def record_card_refund(db, data, actor):
                     "card_refund_settled",
                     "The beneficiary already settled this amount; establish the resulting refund obligation separately",
                 )
+            svc.check_application(
+                db, item, obs.date, part.amount_cents, code="card_refund_settled"
+            )
         elif component["beneficiary_kind"] == "entity":
             _reciprocal_refund_headroom(
                 db, card, component, obs.date, part.amount_cents

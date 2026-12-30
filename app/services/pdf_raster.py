@@ -19,12 +19,15 @@ platform, not a Linux command.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from app.services import upload_limits
 
 PDF_DPI = 300
 
@@ -51,14 +54,36 @@ def _poppler_render(data: bytes, dpi: int) -> tuple[bytes, int]:
         page_count = 1
         try:
             info = subprocess.run(
-                ["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=15
+                ["pdfinfo", "-box", "-f", "1", "-l", "1", str(pdf_path)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
             )
-            if info.returncode == 0:
-                m = re.search(r"^Pages:\s*(\d+)", info.stdout, re.MULTILINE)
-                if m:
-                    page_count = int(m.group(1))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("Could not check the first PDF page size.") from exc
+        # pdftoppm renders the media box, which may be larger than the
+        # displayed crop box. pdfinfo rounds each edge to hundredths of a
+        # point, so allow for rounding at both edges before rasterization.
+        boxes = re.findall(
+            r"^(?:Page\s+1\s+)?MediaBox:[ \t]+(.+)$", info.stdout, re.MULTILINE
+        )
+        if info.returncode != 0 or not boxes:
+            raise ValueError("Could not check the first PDF page size.")
+        try:
+            left, bottom, right, top = map(float, boxes[-1].split())
+            width = math.ceil((abs(right - left) + 0.01) * dpi / 72)
+            height = math.ceil((abs(top - bottom) + 0.01) * dpi / 72)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("Could not check the first PDF page size.") from exc
+        if width * height > upload_limits.MAX_IMAGE_PIXELS:
+            raise upload_limits.ImageTooLarge(
+                f"The first PDF page may exceed {upload_limits.MAX_IMAGE_PIXELS:,} "
+                f"pixels at {dpi} dpi. Save a smaller page or scan an image."
+            )
+        pages = re.findall(r"^Pages:\s*(\d+)", info.stdout, re.MULTILINE)
+        if pages:
+            page_count = int(pages[-1])
         prefix = Path(tmp) / "page"
         try:
             proc = subprocess.run(
@@ -148,8 +173,11 @@ def _windows_render(data: bytes, dpi: int) -> tuple[bytes, int]:
             raise ValueError("The PDF has no pages")
         page = doc.get_page(0)
         opts = PdfPageRenderOptions()
-        opts.destination_width = max(1, int(page.size.width * dpi / 72.0))
-        opts.destination_height = max(1, int(page.size.height * dpi / 72.0))
+        width = max(1, int(page.size.width * dpi / 72.0))
+        height = max(1, int(page.size.height * dpi / 72.0))
+        upload_limits.check_pixels(width, height)
+        opts.destination_width = width
+        opts.destination_height = height
         out = Stream()
         # RenderToStreamAsync takes the stream alone; the overload that
         # takes options is a separate method in WinRT (skytech, 2.10.0
@@ -225,6 +253,7 @@ def _macos_render(data: bytes, dpi: int) -> tuple[bytes, int]:
     scale = dpi / 72.0
     width = max(1, int(box.size.width * scale))
     height = max(1, int(box.size.height * scale))
+    upload_limits.check_pixels(width, height)
     cs = Quartz.CGColorSpaceCreateDeviceRGB()
     ctx = Quartz.CGBitmapContextCreate(
         None, width, height, 8, 0, cs, Quartz.kCGImageAlphaNoneSkipLast
@@ -310,6 +339,9 @@ def rasterize(
         tried = True
         try:
             return render(data, dpi)
+        except upload_limits.ImageTooLarge:
+            # A size refusal applies to every renderer, including fallbacks.
+            raise
         except Exception as exc:  # noqa: BLE001 — try the next renderer
             last_error = exc
             continue

@@ -297,6 +297,11 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("GET", "/api/portfolio/payee-summary"),
     ("GET", "/api/portfolio/bank-accounts"),
     ("GET", "/api/portfolio/property-summary"),
+    # MCP reporting and registered evidence, tested in test_portfolio_mcp_filters.
+    ("POST", "/api/portfolio/property-summary/export"),
+    ("GET", "/api/portfolio/bank-import-audit"),
+    ("GET", "/api/portfolio/bank-workbook-check"),
+    ("GET", "/api/portfolio/open-item-register"),
     ("GET", "/api/portfolio/check-register"),
     ("GET", "/api/portfolio/payee-payment-review"),
     ("GET", "/api/portfolio/shortage-register"),

@@ -52,6 +52,8 @@ CATALOGS = {
         ],
         "read_tools": [
             "bank_accounts",
+            "bank_import_audit",
+            "bank_workbook_check",
             "check_register",
             "transaction_register",
             "transaction_family",
@@ -73,6 +75,8 @@ CATALOGS = {
             "record_card_coverage",
         ],
         "read_tools": [
+            "bank_import_audit",
+            "bank_workbook_check",
             "card_state",
             "movement_check",
             "bank_accounts",
@@ -134,6 +138,7 @@ CATALOGS = {
             "shortage_register",
             "shortage_assessment",
             "fund_rollforward",
+            "open_item_register",
             "owner_custody_state",
             "outgoing_funding_assessment",
             "outgoing_funding_assessments",
@@ -151,6 +156,7 @@ CATALOGS = {
             "record_processor_batch",
         ],
         "read_tools": [
+            "open_item_register",
             "invoice_state",
             "receipt_candidates",
             "observation_states",
@@ -240,6 +246,8 @@ CATALOGS = {
         ],
         "read_tools": [
             "overview",
+            "payee_summary",
+            "open_item_register",
             "property_summary",
             "statement_pack",
             "statement_activity",

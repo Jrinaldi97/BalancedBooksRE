@@ -7,10 +7,9 @@ corrections, matching new scans to stored templates, region-reading the
 remembered boxes, and the endpoint wiring — with region OCR faked so no
 tesseract binary is needed."""
 
-import io
-
 from app.models.ocr_templates import OcrTemplate
 from app.services import ocr_regions, ocr_service, ocr_template_store
+from tests.upload_images import raster
 
 # A fake receipt: word boxes in "scan A" space, and the same layout at 2x
 # scale + 7px shift for "scan B" (a rescan at different DPI/placement).
@@ -248,7 +247,7 @@ def test_scan_applies_template_end_to_end(client, db_session, monkeypatch, tmp_p
 
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("r.png", io.BytesIO(b"fakepng").read(), "image/png")},
+        files={"file": ("r.png", raster(320, 180), "image/png")},
     )
     assert r.status_code == 200, r.text
     body = r.json()
@@ -269,7 +268,7 @@ def test_region_save_teaches_template(client, db_session, monkeypatch, tmp_path)
 
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("r.png", io.BytesIO(b"fakepng").read(), "image/png")},
+        files={"file": ("r.png", raster(320, 180), "image/png")},
     )
     intake_id = r.json()["intake_id"]
     total_box = _box_around(_words()[-1])

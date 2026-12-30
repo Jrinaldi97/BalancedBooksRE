@@ -223,7 +223,10 @@ def test_poll_captures_approved_order(monkeypatch):
                                 "captures": [
                                     {
                                         "status": "COMPLETED",
-                                        "amount": {"value": "123.45"},
+                                        "amount": {
+                                            "value": "123.45",
+                                            "currency_code": "USD",
+                                        },
                                     }
                                 ]
                             },
@@ -231,7 +234,19 @@ def test_poll_captures_approved_order(monkeypatch):
                     ],
                 },
             )
-        return FakeResponse(200, {"id": "ORDER9", "status": "APPROVED"})
+        return FakeResponse(
+            200,
+            {
+                "id": "ORDER9",
+                "status": "APPROVED",
+                "purchase_units": [
+                    {
+                        "custom_id": "42",
+                        "amount": {"value": "123.45", "currency_code": "USD"},
+                    }
+                ],
+            },
+        )
 
     monkeypatch.setattr(pp._http, "send", fake_send)
     result = PayPalProvider().poll_status("ORDER9", SETTINGS)

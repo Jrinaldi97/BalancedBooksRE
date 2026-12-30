@@ -39,13 +39,14 @@ from app.models.users import ROLE_BOOKKEEPER, ROLE_READONLY, User
 from app.services import auth as auth_service
 from app.services import storage
 from app.services.audit import register_audit_hooks
+from tests.upload_images import raster
 
 # The seeded admin row is never signed in to with a password; a named
 # constant keeps it apart from the username for the secret scanner.
 _NO_PASSWORD = "x"
 
-PNG_ACME = b"\x89PNG\r\n\x1a\n" + b"acme-red-logo"
-PNG_BRAVO = b"\x89PNG\r\n\x1a\n" + b"bravo-blue-logo"
+PNG_ACME = raster(color="red")
+PNG_BRAVO = raster(color="blue")
 VIEWER_PW = "viewer-password-1"
 KEEPER_PW = "keeper-password-1"
 
@@ -485,7 +486,9 @@ def _scan(client, monkeypatch, name="receipt.png"):
     )
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": (name, b"\x89PNG\r\n\x1a\nscan-" + name.encode(), "image/png")},
+        files={
+            "file": (name, raster(color=(len(name), ord(name[0]), 255)), "image/png")
+        },
     )
     assert r.status_code == 200, r.text
     return r.json()["intake_id"]

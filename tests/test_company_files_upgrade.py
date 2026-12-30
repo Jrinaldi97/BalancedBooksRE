@@ -39,6 +39,7 @@ from starlette.requests import HTTPConnection
 import app.database as db_module
 from app.database import get_db
 from app.main import app
+from tests.upload_images import PNG
 
 # The seeded admin row is never signed in to with a password; a named
 # constant keeps it apart from the username for the secret scanner.
@@ -554,7 +555,7 @@ def test_the_app_keeps_and_serves_files_on_postgresql(
         )
 
         # the logo, replaced; the PDF embeds the company's own
-        png = b"\x89PNG\r\n\x1a\npostgres-logo"
+        png = PNG
         r = client.post(
             "/api/uploads/logo",
             files={"file": ("logo.png", io.BytesIO(png), "image/png")},
@@ -574,7 +575,7 @@ def test_the_app_keeps_and_serves_files_on_postgresql(
         )
         r = client.post(
             "/api/ocr/receipt",
-            files={"file": ("pg-scan.png", b"\x89PNG\r\n\x1a\nscan", "image/png")},
+            files={"file": ("pg-scan.png", PNG, "image/png")},
         )
         assert r.status_code == 200, r.text
         intake_id = r.json()["intake_id"]

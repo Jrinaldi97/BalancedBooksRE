@@ -1,4 +1,14 @@
 {
+  "2.36.0": {
+    "title": "BalancedBooksRE property trends and bank source checks",
+    "items": [
+      "Ask BBRE to compare monthly property results or payee activity, including months with no recorded movement.",
+      "Save a property measure as a PDF or CSV. Review the basis, reporting cutoff and unassigned activity.",
+      "Restart older XLS and XLSX previews. BBRE checks physical XLSX rows and compares repeated movements in older XLS exports.",
+      "Inspect items and signed applications as of a date. Earlier payments and returns must leave each later balance in range.",
+      "Start a fresh ChatGPT or Codex connection after installing the updated Mac app and plugin."
+    ]
+  },
   "2.35.1": {
     "title": "BalancedBooksRE explains opening balances and card corrections",
     "items": [

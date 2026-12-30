@@ -15,12 +15,13 @@
 #
 # API base by environment: sandbox → api-m.sandbox.paypal.com,
 # live → api-m.paypal.com. OAuth2 client-credentials bearer tokens are
-# cached in-process (~9 h lifetime; cache keyed by client id so a
-# credential change invalidates naturally).
+# cached by environment, client id and credential fingerprint.
 # ============================================================================
 
 import base64
+import hashlib
 import logging
+import re
 import time
 from decimal import Decimal
 from typing import Mapping, Optional
@@ -28,7 +29,12 @@ from typing import Mapping, Optional
 from app.models.invoices import Invoice
 from app.services.accounting import _q
 from app.services.payments import _http
-from app.services.payments.base import CheckoutSession, PaymentProvider, PaymentResult
+from app.services.payments.base import (
+    CheckoutSession,
+    PaymentProvider,
+    PaymentResult,
+    named_invoice,
+)
 from app.services.donor_documents import document_label
 from app.services.terminology import document_reference, terms_for
 
@@ -39,8 +45,8 @@ _BASE_URLS = {
     "live": "https://api-m.paypal.com",
 }
 
-# In-process token cache: {client_id: (access_token, expires_epoch)}
-_token_cache: dict[str, tuple[str, float]] = {}
+# A reused client id must not share tokens across environments or a key rotation.
+_token_cache: dict[tuple[str, str, bytes], tuple[str, float]] = {}
 
 
 def api_base(settings: Mapping[str, str]) -> str:
@@ -171,8 +177,12 @@ class PayPalProvider(PaymentProvider):
     # -- auth ------------------------------------------------------------
 
     def _access_token(self, settings: Mapping[str, str]) -> str:
-        client_id = settings["paypal_client_id"]
-        cached = _token_cache.get(client_id)
+        key = (
+            api_base(settings),
+            settings["paypal_client_id"],
+            hashlib.sha256(settings["paypal_client_secret"].encode()).digest(),
+        )
+        cached = _token_cache.get(key)
         if cached and cached[1] > time.time() + 60:
             return cached[0]
         resp = _http.send(build_token_request(settings))
@@ -180,7 +190,7 @@ class PayPalProvider(PaymentProvider):
             raise ValueError(f"PayPal auth failed (HTTP {resp.status_code})")
         data = resp.json()
         token = data["access_token"]
-        _token_cache[client_id] = (token, time.time() + int(data.get("expires_in", 0)))
+        _token_cache[key] = (token, time.time() + int(data.get("expires_in", 0)))
         return token
 
     # -- checkout --------------------------------------------------------
@@ -191,9 +201,7 @@ class PayPalProvider(PaymentProvider):
         token = self._access_token(settings)
         resp = _http.send(build_order_request(invoice, settings, base_url, token))
         if resp.status_code not in (200, 201):
-            logger.error(
-                "PayPal order create failed: %s %s", resp.status_code, resp.text
-            )
+            logger.error("PayPal order create failed: HTTP %s", resp.status_code)
             raise ValueError(f"PayPal order creation failed (HTTP {resp.status_code})")
         order = resp.json()
         approve = next(
@@ -231,24 +239,33 @@ class PayPalProvider(PaymentProvider):
             raise ValueError("Invalid webhook signature")
 
         event = request["json"]["webhook_event"]
-        if event.get("event_type") != "PAYMENT.CAPTURE.COMPLETED":
+        if (
+            not isinstance(event, dict)
+            or event.get("event_type") != "PAYMENT.CAPTURE.COMPLETED"
+        ):
             return None
 
-        resource = event.get("resource") or {}
-        amount = (resource.get("amount") or {}).get("value")
-        custom_id = resource.get("custom_id")
-        order_id = (
-            ((resource.get("supplementary_data") or {}).get("related_ids") or {}).get(
-                "order_id"
-            )
-            or resource.get("id")
-            or ""
-        )
+        resource = event.get("resource")
+        if (
+            not isinstance(resource, dict)
+            or resource.get("status", "COMPLETED") != "COMPLETED"
+        ):
+            return None
+        amount = _usd_amount(resource.get("amount"))
+        invoice_id = named_invoice(resource.get("custom_id"))
+        if amount is None or ("custom_id" in resource and invoice_id is None):
+            return None
+        # The capture id is not the order id stored at checkout.
+        data = resource.get("supplementary_data")
+        related = data.get("related_ids") if isinstance(data, dict) else None
+        order_id = related.get("order_id") if isinstance(related, dict) else None
+        if not isinstance(order_id, str) or not order_id:
+            return None
         return PaymentResult(
             status="paid",
             external_id=order_id,
-            amount=Decimal(amount) if amount is not None else None,
-            invoice_id=int(custom_id) if custom_id else None,
+            amount=amount,
+            invoice_id=invoice_id,
             raw=resource,
         )
 
@@ -257,62 +274,95 @@ class PayPalProvider(PaymentProvider):
     def poll_status(
         self, external_id: str, settings: Mapping[str, str]
     ) -> PaymentResult:
+        return self.poll_for_invoice(external_id, settings, None)
+
+    def poll_for_invoice(
+        self, external_id: str, settings: Mapping[str, str], invoice_id: int | None
+    ) -> PaymentResult:
+        unknown = PaymentResult(status="unknown", external_id=external_id)
         token = self._access_token(settings)
         resp = _http.send(build_get_order_request(external_id, settings, token))
         if resp.status_code != 200:
-            return PaymentResult(status="unknown", external_id=external_id)
+            return unknown
         order = resp.json()
-        status = order.get("status")
+        if not isinstance(order, dict) or order.get("id") != external_id:
+            return unknown
 
-        if status == "APPROVED":
-            # Approval isn't money — capture it now (idempotent via
-            # PayPal-Request-Id). This is the return-redirect / desktop
-            # recording path.
+        if order.get("status") == "APPROVED":
+            # PayPal captures during the poll. Validate the approved order
+            # before requesting money, then validate the returned capture.
+            unit = _order_unit(order, invoice_id)
+            if unit is None or _usd_amount(unit.get("amount")) is None:
+                return unknown
             cap = _http.send(build_capture_request(external_id, settings, token))
             if cap.status_code in (200, 201):
                 order = cap.json()
-                status = order.get("status")
+                if not isinstance(order, dict) or order.get("id") != external_id:
+                    return unknown
 
-        if status == "COMPLETED":
+        if order.get("status") == "COMPLETED":
+            unit = _order_unit(order, invoice_id)
+            if unit is None:
+                return unknown
+            amount = _captured_amount(unit)
+            if amount is None:
+                return unknown
             return PaymentResult(
                 status="paid",
                 external_id=external_id,
-                amount=_order_captured_amount(order),
-                invoice_id=_order_invoice_id(order),
+                amount=amount,
+                invoice_id=named_invoice(unit.get("custom_id")),
                 raw=order,
             )
-        if status in ("VOIDED",):
+        if order.get("status") == "VOIDED":
             return PaymentResult(status="cancelled", external_id=external_id, raw=order)
         return PaymentResult(status="pending", external_id=external_id, raw=order)
 
 
-def _order_invoice_id(order: dict) -> Optional[int]:
-    units = order.get("purchase_units") or []
-    if units and units[0].get("custom_id"):
-        try:
-            return int(units[0]["custom_id"])
-        except (TypeError, ValueError):
+def _usd_amount(money) -> Decimal | None:
+    """PayPal sends dollar amounts as decimal strings, never fractional cents."""
+    if not isinstance(money, dict) or money.get("currency_code") != "USD":
+        return None
+    value = money.get("value")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,13}(?:[.][0-9]{1,2})?", value):
+        amount = Decimal(value)
+        if amount > 0:
+            return amount
+    return None
+
+
+def _order_unit(order, invoice_id):
+    """A BBRE checkout opens one purchase unit for one invoice."""
+    units = order.get("purchase_units")
+    if not isinstance(units, list) or len(units) != 1 or not isinstance(units[0], dict):
+        return None
+    unit = units[0]
+    if "custom_id" in unit:
+        named = named_invoice(unit["custom_id"])
+        if named is None or (invoice_id is not None and named != invoice_id):
             return None
-    return None
+    if "amount" in unit and _usd_amount(unit["amount"]) is None:
+        return None
+    return unit
 
 
-def _order_captured_amount(order: dict) -> Optional[Decimal]:
-    """Sum completed captures; fall back to the order amount."""
-    units = order.get("purchase_units") or []
+def _captured_amount(unit) -> Decimal | None:
+    """Use the completed order total only if there is no capture breakdown."""
+    payments = unit.get("payments", {})
+    if not isinstance(payments, dict):
+        return None
+    if "captures" not in payments:
+        return _usd_amount(unit.get("amount"))
+    captures = payments["captures"]
+    if not isinstance(captures, list):
+        return None
     total = Decimal("0")
-    found = False
-    for unit in units:
-        captures = ((unit.get("payments") or {}).get("captures")) or []
-        for cap in captures:
-            if cap.get("status") == "COMPLETED":
-                value = (cap.get("amount") or {}).get("value")
-                if value is not None:
-                    total += Decimal(value)
-                    found = True
-    if found:
-        return total
-    if units:
-        value = (units[0].get("amount") or {}).get("value")
-        if value is not None:
-            return Decimal(value)
-    return None
+    for capture in captures:
+        if not isinstance(capture, dict):
+            return None
+        if capture.get("status") == "COMPLETED":
+            amount = _usd_amount(capture.get("amount"))
+            if amount is None:
+                return None
+            total += amount
+    return total or None

@@ -11,6 +11,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from app.services import ocr_service
+from tests.upload_images import PNG
 
 # Mirror of assets/sample-receipts/vendor-office-supply-receipt.pdf
 CANNED_RECEIPT_TEXT = """ACME OFFICE SUPPLY CO.
@@ -26,13 +27,6 @@ Tax (7.25%) $5.20
 TOTAL      $76.93
 VISA **** 2271
 """
-
-
-def _png_bytes() -> bytes:
-    """Arbitrary image-ish bytes. The route no longer decodes images with PIL
-    (Tesseract reads them natively), and ocr_image_bytes is mocked in these
-    endpoint tests, so content is irrelevant here."""
-    return b"\x89PNG\r\n\x1a\nfake-image-data"
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +168,7 @@ def _scan(client, monkeypatch, text=CANNED_RECEIPT_TEXT) -> str:
     )
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("receipt.png", _png_bytes(), "image/png")},
+        files={"file": ("receipt.png", PNG, "image/png")},
     )
     assert r.status_code == 200, r.text
     return r.json()["intake_id"]
@@ -199,7 +193,7 @@ def test_requires_auth(unauthed_client):
     assert (
         unauthed_client.post(
             "/api/ocr/receipt",
-            files={"file": ("r.png", _png_bytes(), "image/png")},
+            files={"file": ("r.png", PNG, "image/png")},
         ).status_code
         == 401
     )
@@ -210,7 +204,7 @@ def test_scan_happy_path(client, db_session, monkeypatch):
     # the scan is kept, bytes and all, in this company's database
     row = _intake_row(db_session, intake_id)
     assert row is not None and row.original_name == "receipt.png"
-    assert row.data == _png_bytes() and row.content_type == "image/png"
+    assert row.data == PNG and row.content_type == "image/png"
 
 
 def test_scan_response_fields(client, monkeypatch, tmp_path):
@@ -223,7 +217,7 @@ def test_scan_response_fields(client, monkeypatch, tmp_path):
     )
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("receipt.png", _png_bytes(), "image/png")},
+        files={"file": ("receipt.png", PNG, "image/png")},
     )
     assert r.status_code == 200
     body = r.json()
@@ -244,7 +238,7 @@ def test_scan_tesseract_missing(client, monkeypatch, tmp_path):
     monkeypatch.setattr(ocr_service, "tesseract_available", lambda: False)
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("receipt.png", _png_bytes(), "image/png")},
+        files={"file": ("receipt.png", PNG, "image/png")},
     )
     assert r.status_code == 200
     body = r.json()
@@ -263,7 +257,7 @@ def test_scan_missing_date_defaults_today(client, monkeypatch, tmp_path):
     )
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("receipt.png", _png_bytes(), "image/png")},
+        files={"file": ("receipt.png", PNG, "image/png")},
     )
     assert r.status_code == 200
     body = r.json()
@@ -277,7 +271,7 @@ def test_scan_unusable_language_data(client, monkeypatch, tmp_path):
     monkeypatch.setattr(ocr_service, "ocr_language", lambda: None)
     r = client.post(
         "/api/ocr/receipt",
-        files={"file": ("receipt.png", _png_bytes(), "image/png")},
+        files={"file": ("receipt.png", PNG, "image/png")},
     )
     assert r.status_code == 200
     assert r.json()["ocr_available"] is False
@@ -408,7 +402,7 @@ def test_attach_to_invoice(
     assert _intake_row(db_session, intake_id) is None
     assert row.stored_file.kind == "attachment" and row.stored_file.token is None
     download = client.get(f"/api/attachments/download/{row.id}")
-    assert download.status_code == 200 and download.content == _png_bytes()
+    assert download.status_code == 200 and download.content == PNG
 
 
 def test_attach_to_expense(client, db_session, monkeypatch, tmp_path, seed_accounts):
@@ -906,3 +900,56 @@ def test_parse_date_skips_return_policy_and_promo_lines():
         == "2026-08-14"
     )
     assert ocr_service.parse_date("Return by 02/15/2021") is None
+
+
+def test_vision_mixed_tax_label_preserves_raw_text_and_requires_review(
+    client, monkeypatch
+):
+    from app.services import ocr_engines
+    from types import SimpleNamespace
+
+    text = CANNED_RECEIPT_TEXT.replace("Tax", "\u0422\u0430\u0445")
+    engine = SimpleNamespace(
+        unavailable_reason=lambda: None,
+        recognize=lambda data: ocr_engines.OcrResult(text=text, engine="vision"),
+    )
+    monkeypatch.setattr(ocr_engines, "get_engine", lambda *args: engine)
+    response = client.post(
+        "/api/ocr/receipt", files={"file": ("receipt.png", PNG, "image/png")}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["tax"] == "5.20" and body["tax_detected"]
+    assert body["raw_text"] == text
+    assert body["partial"] and any(
+        "ambiguous tax label" in reason for reason in body["partial_reasons"]
+    )
+    assert not body["template_applied"]
+
+
+def test_vision_tax_requires_one_actual_amount_and_a_reconciled_total():
+    row = "\u0422a\u0445 (7.25%) $5.20"
+    for value in (
+        "",
+        row + "\n" + row,
+        "Fee $5.20",
+        row.replace("5.20", "6.20"),
+        row.replace("$5.20", ""),
+        row + "\nTax exempt",
+    ):
+        text = CANNED_RECEIPT_TEXT.replace("Tax (7.25%) $5.20", value)
+        extracted = ocr_service.extract_receipt(text)
+        assert ocr_service.vision_tax_candidate(text, extracted) is None
+
+    text = CANNED_RECEIPT_TEXT.replace("Tax (7.25%) $5.20", row)
+    extracted = ocr_service.extract_receipt(text)
+    assert ocr_service.vision_tax_candidate(text, extracted) == "5.20"
+    for updates in [
+        dict(subtotal=None),
+        dict(total=None),
+        dict(tax="3.00"),
+        dict(total_confidence="low"),
+    ]:
+        assert (
+            ocr_service.vision_tax_candidate(text, dict(extracted, **updates)) is None
+        )

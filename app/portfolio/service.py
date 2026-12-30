@@ -1264,8 +1264,44 @@ def recognize(db, data, actor):
     return {**result, "item_id": item.id}
 
 
+def check_application(db, item, day, delta, *, code="overpayment"):
+    """An earlier payment/return changes every later end-of-day balance.
+
+    Checking only today misses later settlements. Checking only the final
+    balance misses a breach concealed by an intervening return or repayment.
+    """
+    application = m.ItemApplication
+    changes = dict(
+        db.query(m.Event.date, func.sum(application.amount_cents))
+        .select_from(application)
+        .join(m.Event, m.Event.id == application.event_id)
+        .filter(application.item_id == item.id)
+        .group_by(m.Event.date)
+        .all()
+    )
+    changes[day] = changes.get(day, 0) + delta
+    applied = 0
+    for cutoff, change in sorted(changes.items()):
+        applied += change
+        if cutoff >= day and not 0 <= applied <= item.amount_cents:
+            message = (
+                "Return exceeds prior settlements"
+                if applied < 0
+                else "Payment exceeds remaining recognized item"
+            )
+            fail(
+                code,
+                f"{message} on {cutoff.isoformat()}. Check dated applications for item {item.id}.",
+            )
+
+
 def settle(db, data, actor, returned=False):
     item = get(db, m.OpenItem, data.item_id)
+    if item.kind == "owner_custody":
+        fail(
+            "special_workflow",
+            "Verify the beneficiary in owner_custody_state and use the dedicated custody payout workflow",
+        )
     correcting = isinstance(data, s.PostedSettlementInput)
     if correcting:
         from app.portfolio.observation_state import observation_state
@@ -1293,26 +1329,12 @@ def settle(db, data, actor, returned=False):
             "Bank movement has the wrong direction for this item",
         )
     amount = abs(obs.amount_cents)
-    settled = (
-        db.query(func.coalesce(func.sum(m.ItemApplication.amount_cents), 0))
-        .join(m.Event, m.Event.id == m.ItemApplication.event_id)
-        .filter(m.ItemApplication.item_id == item.id, m.Event.date <= obs.date)
-        .scalar()
-    )
-    if amount > (settled if returned else item.amount_cents - settled):
-        fail(
-            "overpayment",
-            (
-                "Return exceeds prior settlements"
-                if returned
-                else "Payment exceeds remaining recognized item"
-            ),
-        )
     if obs.date < item.date:
         fail(
             "settlement_date",
             "Use a supported advance/prepayment workflow for settlement before recognition",
         )
+    check_application(db, item, obs.date, -amount if returned else amount)
     bank = line(
         obs.account_id,
         obs.amount_cents,
