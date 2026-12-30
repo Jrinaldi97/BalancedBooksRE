@@ -7,3 +7,6 @@ ruff>=0.6.0
 pypdf>=5.0.0  # reads rendered PDFs back in tests (the invoice header layout)
 
 xlwt==1.3.0  # Generate synthetic legacy XLS fixtures only; never shipped with the app
+
+# WinZip AES-256 support for native BBRE recovery archives.
+pyzipper==0.4.0

@@ -119,7 +119,7 @@ def context(
         "company_file": Path(database).name if database else None,
         "database_engine": db.get_bind().dialect.name,
         "app_version": __version__,
-        "portfolio_release": "2026.12-periods.2.36.0.1",
+        "portfolio_release": "2026.12-recovery.2.36.1.1",
         "schema_revisions": versions,
         "command_schema_digest": schema_digest(),
         "company_session_id": session_id,
@@ -165,6 +165,7 @@ def context(
             "review_tools": "open_item_register separates recognition dates and applications through as_of. Check every affected day before settlement. shortage_register groups open alerts by bank and fund. Review the individual shortage_assessment before acting. payee_payment_review separates direct payments, cards, transfers, incoming funds and unresolved evidence by holder. check_register finds typed checks and separates document links from covering statements.",
             "payees": "Use payee_register for actual bank/card legs and payee_directory for identities. Payee metadata has a separate payee_digest. Statement labels are evidence only. Tax IDs use the local terminal.",
             "projections": ["full", "compact"],
+            "disaster_recovery": "On the packaged Mac stdio connection, use create_disaster_recovery_backup with a new key and the identity binding, then disaster_recovery_status with that key. Keep the password private.",
             "mutation_preconditions": runtime.ConnectionExpectation.model_json_schema(),
             "request_status": "request_result recovers committed synchronous work. submit_operation/operation_status also persist accepted and running stages; explicitly resume interrupted work with its same key.",
             "durable_operations": {

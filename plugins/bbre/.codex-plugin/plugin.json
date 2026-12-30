@@ -1,7 +1,7 @@
 {
   "name": "bbre",
-  "version": "2.36.0",
-  "description": "Compare property and payee activity over time, audit bank imports, trace open items and reconcile local BalancedBooksRE books on Mac.",
+  "version": "2.36.1",
+  "description": "Create a verified encrypted Mac recovery backup, compare property and payee activity, audit bank imports and reconcile local BalancedBooksRE books.",
   "author": {
     "name": "BalancedBooksRE"
   },
@@ -13,13 +13,13 @@
   "interface": {
     "displayName": "BBRE",
     "shortDescription": "BalancedBooksRE accounting",
-    "longDescription": "Compare property and payee activity over time, audit bank imports, trace open items and reconcile local BalancedBooksRE books on Mac.",
+    "longDescription": "Create a verified encrypted Mac recovery backup, compare property and payee activity, audit bank imports and reconcile local BalancedBooksRE books.",
     "developerName": "BalancedBooksRE",
     "category": "Productivity",
     "defaultPrompt": [
       "Count open reviews by type in my selected BBRE company.",
       "Trace the opening balance and activity for a property fund.",
-      "Compare bank statement ending balances with the BBRE ledger."
+      "Create an encrypted disaster recovery backup of my selected BBRE company and verify the restore."
     ]
   },
   "skills": "./skills/",

@@ -124,6 +124,20 @@ def verified_data(root):
     ]
 
 
+def release_source(root, work):
+    """Ship exactly the clean commit, independent of a checkout at backup time."""
+    metadata = json.loads((root / "app/portfolio/build_manifest.json").read_text())
+    commit = metadata["source_commit"]
+    if _git(root, "rev-parse", "HEAD") != commit or metadata["dirty"]:
+        raise ValueError("Recovery source must match the release manifest")
+    target = work / "Source.zip"
+    subprocess.run(
+        ["git", "-C", str(root), "archive", "--format=zip", "-o", str(target), commit],
+        check=True,
+    )
+    return str(target), "recovery"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

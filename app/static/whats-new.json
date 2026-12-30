@@ -1,4 +1,13 @@
 {
+  "2.36.1": {
+    "title": "BalancedBooksRE encrypted recovery backups for Mac",
+    "items": [
+      "Ask BBRE to create an encrypted disaster recovery backup of the selected company.",
+      "The ZIP includes the app, source, plugin, company database and credentials. BBRE tests the restore in a temporary folder.",
+      "Save the password separately in a password manager. Keep a copy of the ZIP off the original Mac.",
+      "Reconnect the updated app and plugin before requesting a backup."
+    ]
+  },
   "2.36.0": {
     "title": "BalancedBooksRE property trends and bank source checks",
     "items": [

@@ -190,6 +190,7 @@ WRITE = ToolAnnotations(
 # Set only by the native desktop entry point. Standalone HTTP adapters
 # continue to connect to their configured loopback application directly.
 native_preflight = None
+native_recovery = None
 
 
 def configuration():
@@ -946,6 +947,48 @@ async def identity_mappings(
 EXPORT = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
 )
+
+
+async def _recovery(key, *, start, expected=None, wait=0):
+    import asyncio
+    import re
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", key):
+        raise _InvalidArguments(
+            "Use 1 to 100 letters, digits, hyphens or underscores for the backup key."
+        )
+    if not 0 <= wait <= 15:
+        raise _InvalidArguments("Wait between 0 and 15 seconds.")
+    if native_recovery is None or native_preflight is None:
+        raise _InvalidArguments(
+            "Use the packaged BBRE Mac plugin for local recovery backups."
+        )
+    identity = await context(projection="identity")
+    binding = identity.get("expected_connection")
+    if not binding or (start and expected != binding):
+        raise ToolError(
+            json.dumps(
+                dict(
+                    ok=False,
+                    code="connection_precondition_failed",
+                    execution_state="not_sent",
+                    recovery="Refresh identity context and confirm the selected Mac company and build.",
+                )
+            )
+        )
+    return await asyncio.to_thread(native_recovery, key, identity, start, wait)
+
+
+@mcp.tool(annotations=WRITE)
+async def create_disaster_recovery_backup(key: str, expected_connection: dict) -> dict:
+    """Start a verified AES-256 recovery ZIP for the selected company in the native Mac app. Use a fresh nonsecret key per snapshot and the complete identity binding. Poll disaster_recovery_status with that key until completed. Never read or send the separate password."""
+    return await _recovery(key, start=True, expected=expected_connection)
+
+
+@mcp.tool(annotations=READ)
+async def disaster_recovery_status(key: str, wait_seconds: int = 0) -> dict:
+    """Check a local recovery job for this company, waiting up to 15 seconds. Only completed backups have passed the restore drill. Report paths, never the password."""
+    return await _recovery(key, start=False, wait=wait_seconds)
 
 
 @mcp.tool(annotations=EXPORT)

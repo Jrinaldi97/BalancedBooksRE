@@ -1,0 +1,51 @@
+BalancedBooksRE @VERSION@ | Apple silicon Mac | macOS 14 or later
+Source commit @COMMIT@
+Company file @BOOK@ | SQLite revision @SCHEMA@
+Snapshot @SNAPSHOT@ | Transactions @COUNT@
+
+Use a clean Mac user account with enough free space for two uncompressed copies
+of the database and the Mac app. Keep the original encrypted ZIP intact. Before
+extraction, compare its SHA-256 with the receipt saved at backup time. Use a
+WinZip AES-compatible extractor such as Keka or 7-Zip in a private local folder
+outside cloud sync. Preserve hidden files. The decrypted folder contains live
+financial records and credentials. Only run the script from your verified ZIP.
+
+1. Quit BBRE and Codex. In Terminal type cd followed by a space. Drag the
+   folder containing this document into Terminal and press Return. Run
+
+   /bin/bash restore.sh
+
+   The script checks hashes, the database, the credential and the Mac signature.
+   It refuses to replace an existing BBRE data folder, app or local marketplace.
+   If it stops, preserve your existing books and use a clean account. Never
+   merge a database with old WAL or SHM files. The script prints the private
+   staging folder location if a failure occurs after staging starts.
+
+2. Open ~/Applications/BalancedBooksRE.app. This internal build is ad-hoc signed.
+   Follow your Mac's security policy. Confirm the company selection above.
+   Settings, book and local credential are under
+   ~/Library/Application Support/BalancedBooksRE/.
+   Only the selected book is included, even if the registry lists other names.
+
+3. Install Codex and sign in separately. Add ~/BBRE-Local as a local plugin
+   marketplace in Codex. Its manifest is .agents/plugins/marketplace.json.
+   If using the Codex CLI in Terminal, run
+
+   codex plugin marketplace add "$HOME/BBRE-Local"
+   codex plugin add bbre@bbre-local
+
+   Otherwise install and enable bbre from bbre-local in the app.
+   Start a fresh chat and confirm
+   the BBRE company, app version, schema and transaction count above before
+   posting. If a different company opens, quit and check active-company.json
+   and the plugin's --company-file setting. Use one live copy of a book.
+
+4. Keep the ZIP and its password separately off the original Mac. Securely
+   remove the decrypted staging files after verification. Keep the installed
+   app, marketplace and data. Source.zip is optional for rebuilding.
+   External originals such as Dropbox documents, external account sign-ins,
+   personal passphrases, past backups and exported reports are separate.
+   Keep any passphrase for encrypted payee IDs in your password manager.
+
+SlowBooks Pro 2026 — originally created by Trent Von Holten
+BalancedBooksRE is an independently modified fork. See LICENSE in Source.zip.

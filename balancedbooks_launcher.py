@@ -857,6 +857,12 @@ def main():
 
             mcp_server.configuration()
             mcp_server.native_preflight = listener.connect
+            if sys.platform == "darwin" and getattr(sys, "frozen", False):
+                from app.portfolio.recovery import NativeRecovery
+
+                mcp_server.native_recovery = NativeRecovery(
+                    args.data_dir, database, token_path, Path(sys.executable)
+                )
             mcp_server.mcp.run(transport="stdio")
         finally:
             listener.close()

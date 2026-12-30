@@ -149,3 +149,25 @@ def test_mac_report_fonts_are_selected_from_the_running_bundle(tmp_path, monkeyp
     assert os.environ["FONTCONFIG_FILE"] == str(fonts)
     assert not config.exists()
     assert fonts.read_text() == "<fontconfig/>"
+
+
+def test_recovery_archive_is_only_the_pinned_release(tmp_path):
+    from zipfile import ZipFile
+    from scripts.bbre_build_manifest import release_source
+
+    root = _repo(tmp_path)
+    metadata = manifest(root)
+    target = root / "app/portfolio/build_manifest.json"
+    target.write_text(json.dumps(metadata))
+    (root / "local_private.py").write_text("ignored")
+    (root / "app/static/main.js").write_text("later edit")
+    name, destination = release_source(root, tmp_path)
+    assert destination == "recovery"
+    with ZipFile(name) as z:
+        assert z.comment.decode() == metadata["source_commit"]
+        assert z.read("app/static/main.js") == b"Example"
+        assert "local_private.py" not in z.namelist()
+        assert "app/portfolio/build_manifest.json" not in z.namelist()
+    target.write_text(json.dumps({**metadata, "source_commit": "0" * 40}))
+    with pytest.raises(ValueError, match="release manifest"):
+        release_source(root, tmp_path)

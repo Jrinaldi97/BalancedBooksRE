@@ -53,3 +53,13 @@ packaging/macos/slowbookspro.icns
 
 # Generated from a clean source commit immediately before the local Mac build.
 app/portfolio/build_manifest.json
+
+# Local recovery artifacts contain company credentials or their passwords.
+BBRE-Recovery-*.zip
+BBRE-Recovery-*.txt
+Recovery Backups/
+Recovery Passwords/
+Recovery Jobs/
+*.db.token
+ai-connection.token
+settings.env

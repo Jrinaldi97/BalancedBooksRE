@@ -1,0 +1,20 @@
+{
+  "name": "bbre-local",
+  "interface": {
+    "displayName": "BBRE Local"
+  },
+  "plugins": [
+    {
+      "name": "bbre",
+      "source": {
+        "source": "local",
+        "path": "./plugins/bbre"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

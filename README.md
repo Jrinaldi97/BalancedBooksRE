@@ -1,6 +1,8 @@
 # BalancedBooksRE
 
-BalancedBooksRE **2.36.0** is a Mac accounting application for real-estate portfolios. Its primary interface is the local BBRE plugin in ChatGPT Desktop and Codex. [Release notes and upgrade instructions](docs/releases/2.36.0.md) · [BBRE plugin](plugins/bbre) · [Accounting guide](BALANCEDBOOKSRE.md)
+BalancedBooksRE **2.36.1** is a Mac accounting application for real-estate portfolios. Its primary interface is the local BBRE plugin in ChatGPT Desktop and Codex. [Release notes and upgrade instructions](docs/releases/2.36.1.md) · [BBRE plugin](plugins/bbre) · [Accounting guide](BALANCEDBOOKSRE.md)
+
+Ask BBRE to **create and verify an encrypted disaster recovery backup**. The Mac plugin restores a test copy before publishing the ZIP. Keep the password separately in a password manager. See [backup and restore instructions](docs/releases/2.36.1.md).
 
 Ask for monthly net income by property, compare payee activity by account holder or trace a bill through its signed applications. The native app can save a property report in PDF or CSV and compare a local bank preview with stored observations without importing anything. Earlier payments and returns now respect later applications. See the [workflow examples](plugins/bbre/skills/balancedbooksre/references/reporting.md).
 

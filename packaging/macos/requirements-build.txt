@@ -7,3 +7,6 @@ pillow==13.0.0
 # bundled ONLY into the frozen mac build (see app/services/ocr_engines.py).
 pyobjc-framework-Vision==12.2.2
 pyobjc-framework-Quartz==12.2.2
+
+# WinZip AES-256 support for native BBRE recovery archives.
+pyzipper==0.4.0

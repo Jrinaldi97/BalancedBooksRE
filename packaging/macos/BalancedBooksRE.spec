@@ -6,6 +6,7 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 root = Path(SPECPATH).resolve().parents[1]
 checks = runpy.run_path(str(root / "scripts/bbre_build_manifest.py"))
 datas = checks["verified_data"](root) + collect_data_files("certifi")
+datas.append(checks["release_source"](root, Path(workpath)))
 version = runpy.run_path(str(root / "app/__init__.py"))["__version__"]
 a = Analysis(
     [str(root / "balancedbooks_launcher.py")],
@@ -54,7 +55,7 @@ app = BUNDLE(
     bundle_identifier="com.balancedbooksre.desktop",
     info_plist={
         "CFBundleShortVersionString": version,
-        "CFBundleVersion": "20261230.1",
+        "CFBundleVersion": "20261230.2",
         "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "NSDocumentsFolderUsageDescription": "Save accounting statements and exports you request.",
