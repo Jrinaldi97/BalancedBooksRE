@@ -6,7 +6,7 @@ from operator import itemgetter
 
 from sqlalchemy import or_, exists, select, func, literal_column, true
 from app.portfolio import models as m
-from app.portfolio.observation_state import observation_states
+from app.portfolio.observation_state import observation_packets
 from app.portfolio.reports import read_snapshot
 from app.portfolio.schemas import MAX_ID
 from app.portfolio.service import digest, fail
@@ -15,7 +15,37 @@ from app.portfolio.service import digest, fail
 def _receipt_filter(db, event_ids, review_ids):
     request = m.RequestRecord
     result = request.result
-    if db.get_bind().dialect.name != "sqlite":
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        from sqlalchemy import ARRAY, Text, any_, case, cast
+
+        # Compare the original JSON tokens, not coerced numbers. Quoted IDs,
+        # booleans and oversized integers cannot match or cause cast errors.
+        def tokens(ids):
+            return any_(cast([str(ident) for ident in ids], ARRAY(Text)))
+
+        filters = []
+        if review_ids:
+            filters.append(cast(result["review_id"], Text) == tokens(review_ids))
+        if event_ids:
+            targets = tokens(event_ids)
+            array = result["event_ids"]
+            linked = func.json_array_elements(
+                case((func.json_typeof(array) == "array", array))
+            ).table_valued("value")
+            filters.extend(
+                (
+                    cast(result["event_id"], Text) == targets,
+                    cast(result["validated_event_id"], Text) == targets,
+                    exists(
+                        select(1)
+                        .select_from(linked)
+                        .where(cast(linked.c.value, Text) == targets)
+                    ),
+                )
+            )
+        return or_(*filters)
+    if dialect != "sqlite":
         linked = func.json_each(result, "$.event_ids").table_valued("value")
         return or_(
             result["event_id"].as_integer().in_(event_ids),
@@ -58,6 +88,22 @@ def _receipt_filter(db, event_ids, review_ids):
     return or_(*filters)
 
 
+def _receipt_links(result):
+    # Preserve batch precedence, order, duplicates and the [None] marker on
+    # review-only receipts. A malformed ID must never become another claim.
+    def valid(ident):
+        return type(ident) is int and 0 < ident <= MAX_ID
+
+    if "event_ids" in result:
+        batch = result["event_ids"]
+        event_ids = [i for i in batch if valid(i)] if isinstance(batch, list) else []
+    else:
+        event = result.get("event_id", result.get("validated_event_id"))
+        event_ids = [event if valid(event) else None]
+    review = result.get("review_id")
+    return event_ids, review if valid(review) else None
+
+
 def _attach_receipts(db, rows):
     # A shared event can support more than one observation. A receipt that
     # matches both a review and an event must still appear just once per row.
@@ -76,10 +122,7 @@ def _attach_receipts(db, rows):
         .filter(_receipt_filter(db, list(events), list(reviews)))
         .yield_per(16)
     ):
-        event_ids = result.get(
-            "event_ids", [result.get("event_id", result.get("validated_event_id"))]
-        )
-        review_id = result.get("review_id")
+        event_ids, review_id = _receipt_links(result)
         targets = {i for ident in event_ids for i in events.get(ident, ())}
         if review_id in reviews:
             targets.add(reviews[review_id])
@@ -102,7 +145,11 @@ def _attach_receipts(db, rows):
         row["receipt_references"].sort(key=itemgetter("key"))
 
 
-def verification_export(db, after_id=0, limit=100, expected_book_digest=None):
+def verification_export(
+    db, after_id=0, limit=100, expected_book_digest=None, *, projection="full"
+):
+    if projection not in ("full", "compact"):
+        fail("invalid_projection", "Choose a full or compact export")
     if (
         type(after_id) is not int
         or not 0 <= after_id <= MAX_ID
@@ -133,20 +180,33 @@ def verification_export(db, after_id=0, limit=100, expected_book_digest=None):
     ]
     more = len(ids) > limit
     ids = ids[:limit]
-    states = observation_states(db, ids) if ids else []
+    # The state digest covers the complete review, including the proof text.
+    # Project only after assembly. Avoid a second list of complete states.
+    packets = observation_packets(db, ids) if ids else ()
     rows = [
         {
             "observation_id": row["observation"]["id"],
             "state_digest": row["state_digest"],
             "event_ids": row["event_ids"],
             "suspense_residuals": row["suspense_residuals"],
-            "reviews": row["reviews"],
+            "reviews": (
+                row["reviews"]
+                if projection == "full"
+                else [
+                    {
+                        k: v
+                        for k, v in review.items()
+                        if k not in ("detail", "resolution")
+                    }
+                    for review in row["reviews"]
+                ]
+            ),
             "receipt_references": [],
         }
-        for row in states
+        for row, _ in packets
     ]
     _attach_receipts(db, rows)
-    return {
+    result = {
         "book_digest": revision,
         "rows": rows,
         "next_after_id": ids[-1] if more else None,
@@ -154,3 +214,14 @@ def verification_export(db, after_id=0, limit=100, expected_book_digest=None):
         "count": len(rows),
         "verification_scope": "Application state only; not independent source verification",
     }
+    if projection == "full":
+        return result
+    from app.portfolio.runtime import compact_page
+
+    return compact_page(
+        result,
+        "verification-export",
+        ["rows/*/reviews/*/detail", "rows/*/reviews/*/resolution"],
+        after_id,
+        limit,
+    )

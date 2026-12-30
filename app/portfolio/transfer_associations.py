@@ -1,7 +1,7 @@
 """Evidence-only transfer components, with serialized capacity and immutable history."""
 
 from collections import defaultdict
-from sqlalchemy import or_, func, exists, select
+from sqlalchemy import Text, case, cast, or_, func, exists, select
 from app.portfolio import models as m
 
 
@@ -34,20 +34,37 @@ def association_packets(db, observation_ids):
 
 def whole_claims(db, observation_id):
     """Legacy whole links and typed financial transfer matches consume capacity."""
+    postgres = db.get_bind().dialect.name == "postgresql"
+
+    def references(source, field):
+        if postgres:
+            # Compare a JSON number to the canonical ID. Quoted text and
+            # malformed references must not be cast to an integer.
+            return cast(source[field], Text) == str(observation_id)
+        return source[field].as_integer() == observation_id
+
     receipts = (
         db.query(m.RequestRecord.key)
         .filter(
             m.RequestRecord.operation == "link_classified_transfer",
             or_(
-                m.RequestRecord.result["withdrawal_id"].as_integer() == observation_id,
-                m.RequestRecord.result["deposit_id"].as_integer() == observation_id,
+                references(m.RequestRecord.result, "withdrawal_id"),
+                references(m.RequestRecord.result, "deposit_id"),
             ),
         )
         .all()
     )
-    source_ids = func.json_each(m.Event.source, "$.observation_ids").table_valued(
-        "value"
-    )
+    if postgres:
+        array = m.Event.source["observation_ids"]
+        source_ids = func.json_array_elements(
+            case((func.json_typeof(array) == "array", array))
+        ).table_valued("value")
+        matches = cast(source_ids.c.value, Text) == str(observation_id)
+    else:
+        source_ids = func.json_each(m.Event.source, "$.observation_ids").table_valued(
+            "value"
+        )
+        matches = source_ids.c.value == observation_id
     events = (
         db.query(m.Event.id)
         .filter(
@@ -55,13 +72,9 @@ def whole_claims(db, observation_id):
                 ["transfer", "posted_internal_transfer", "posted_intercompany"]
             ),
             or_(
-                m.Event.source["observation_id"].as_integer() == observation_id,
-                m.Event.source["paired_observation_id"].as_integer() == observation_id,
-                exists(
-                    select(1)
-                    .select_from(source_ids)
-                    .where(source_ids.c.value == observation_id)
-                ),
+                references(m.Event.source, "observation_id"),
+                references(m.Event.source, "paired_observation_id"),
+                exists(select(1).select_from(source_ids).where(matches)),
             ),
         )
         .all()

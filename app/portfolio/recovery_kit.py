@@ -98,7 +98,7 @@ def _metadata(root, book, credential, data):
 def _check_book(connection, session, secret):
     versions = connection.execute("SELECT version_num FROM alembic_version").fetchall()
     require(
-        versions == [("bb0011",)],
+        versions == [("bb0012",)],
         "Unsupported company schema. Check the installed BBRE version.",
     )
     require(
@@ -171,7 +171,7 @@ def _software(kit, source, commit, book, snapshot_info):
         "@BOOK@": book,
         "@VERSION@": __version__,
         "@COMMIT@": commit,
-        "@SCHEMA@": "bb0011",
+        "@SCHEMA@": "bb0012",
         "@COUNT@": str(snapshot_info["transactions"]),
         "@SNAPSHOT@": snapshot_info["snapshot_utc"],
     }

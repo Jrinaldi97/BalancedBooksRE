@@ -9,12 +9,13 @@ from datetime import date
 from functools import cache
 import re
 
-from sqlalchemy import and_, func, literal_column, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import aliased
 
 from app.models.accounts import Account, AccountType
 from app.models.transactions import TransactionLine
 from app.portfolio import models as m
+from app.portfolio.observation_state import event_observation_array
 from app.portfolio.payees import _observation_query, _stamp, _statement_label
 from app.portfolio.review_workspace import current_records
 from app.portfolio.schemas import MAX_ID
@@ -42,10 +43,8 @@ def _links(db):
     if db.get_bind().dialect.name == "sqlite":
         # Match the existing JSON expression index. Transfer links require an
         # actual array and can legitimately point outside the statement year.
-        pairs = pairs.filter(
-            func.json_type(m.Event.source, literal_column("'$.observation_ids'"))
-            == "array"
-        )
+        array, is_array = event_observation_array()
+        pairs = pairs.with_entities(array).filter(is_array)
     for (ids,) in pairs:
         if isinstance(ids, list):
             transfers.update(i for i in ids if type(i) is int)

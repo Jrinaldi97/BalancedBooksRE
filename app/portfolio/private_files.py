@@ -22,11 +22,11 @@ def private_text(path: Path, *, limit=4096, tighten=False):
                 raise ValueError(
                     "Private files must be regular files owned by this user"
                 )
+            if info.st_nlink != 1:
+                raise ValueError("Private files must have a single link")
             if info.st_size > limit:
                 raise ValueError("Private file exceeds its size limit")
             if tighten and stat.S_IMODE(info.st_mode) != 0o600:
-                if info.st_nlink != 1:
-                    raise ValueError("Cannot change permissions of a linked file")
                 os.fchmod(fd, 0o600)
             elif info.st_mode & 0o077:
                 raise ValueError("Private file permissions must be owner-only (0600)")

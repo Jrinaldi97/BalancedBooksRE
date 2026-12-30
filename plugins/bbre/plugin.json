@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "bbre",
-  "version": "2.36.1",
+  "version": "2.36.2",
   "description": "Create a verified encrypted Mac recovery backup, compare property and payee activity, audit bank imports and reconcile local BalancedBooksRE books.",
   "author": {
     "name": "BalancedBooksRE"

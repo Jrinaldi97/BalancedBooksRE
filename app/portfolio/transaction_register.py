@@ -2,10 +2,11 @@
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
+from functools import cache
 from itertools import groupby, islice
 import json
 from operator import itemgetter
-from sqlalchemy import func, or_
+from sqlalchemy import bindparam, case, func, or_, select
 from sqlalchemy.orm import aliased
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
@@ -49,6 +50,91 @@ def inventory(db, codes=None, status="open", expected=None):
     )
 
 
+def _selected_reviews(selected, status, after_id, limit, counts_only):
+    review = m.ReviewItem
+    oid = review.observation_id
+    ids = []
+    if status != "open" and selected.session.get_bind().dialect.name == "sqlite":
+        # SQLite pins one read snapshot across these narrow index scans.
+        # Full history may include tens of thousands of resolved flags. Count
+        # them in SQL and fetch only the requested page of observation IDs.
+        by_type = dict(
+            selected.with_entities(review.code, func.count())
+            .group_by(review.code)
+            .all()
+        )
+        totals = (
+            selected.with_entities(
+                oid.label("oid"),
+                func.count().label("flags"),
+                func.count(review.code.distinct()).label("types"),
+            )
+            .group_by(oid)
+            .subquery()
+        )
+        c = totals.c
+        # COUNT(oid) excludes the unlinked group, including when it has
+        # more than one flag or type. Report its flag count separately.
+        distinct, unlinked, multiple_types, multiple_flags = selected.session.query(
+            func.count(c.oid),
+            func.max(case((c.oid.is_(None), c.flags), else_=0)),
+            func.count(case((c.types > 1, c.oid))),
+            func.count(case((c.flags > 1, c.oid))),
+        ).one()
+        if not counts_only and distinct:
+            ids = [
+                ident
+                for (ident,) in selected.with_entities(oid)
+                .filter(oid > after_id)
+                .distinct()
+                .order_by(oid)
+                .limit(limit + 1)
+            ]
+        return by_type, distinct, unlinked or 0, multiple_types, multiple_flags, ids
+
+    # Open flags are sparse. Stream the grouped counts once in cursor order.
+    by_type = Counter()
+    unlinked = distinct = multiple_types = multiple_flags = 0
+    counts = (
+        selected.with_entities(oid, review.code, func.count())
+        .group_by(oid, review.code)
+        .order_by(oid, review.code)
+        .yield_per(256)
+    )
+    for ident, matches in groupby(counts, itemgetter(0)):
+        types = flags = 0
+        for _, code, count in matches:
+            by_type[code] += count
+            types += 1
+            flags += count
+        if ident is None:
+            unlinked = flags
+            continue
+        distinct += 1
+        multiple_types += types > 1
+        multiple_flags += flags > 1
+        if not counts_only and ident > after_id and len(ids) <= limit:
+            ids.append(ident)
+    return by_type, distinct, unlinked, multiple_types, multiple_flags, ids
+
+
+_SOURCE_FIELDS = ("source", "source_key", "fingerprint")
+
+
+def _observations(db, ids, compact):
+    obs = m.BankObservation
+    query = db.query(obs).filter(obs.id.in_(ids)).order_by(obs.id)
+    if compact:
+        # The original bank evidence can be larger than all the visible
+        # fields together. Leave it in SQLite or PostgreSQL until requested.
+        columns = [c for c in obs.__table__.c if c.name not in _SOURCE_FIELDS]
+        for row in query.with_entities(*columns):
+            yield {**row._mapping, "date": row.date.isoformat()}
+    else:
+        for row in query:
+            yield values(row)
+
+
 def register_page(
     db,
     codes,
@@ -59,7 +145,14 @@ def register_page(
     entity_ids=None,
     account_ids=None,
     counts_only=False,
+    *,
+    projection="full",
 ):
+    if projection not in ("full", "compact"):
+        fail("invalid_projection", "Choose a full or compact register")
+    compact = projection == "compact"
+    if compact and any(items == [] for items in (entity_ids, account_ids, codes)):
+        fail("invalid_scope", "Supply a nonempty filter or omit it")
     if any(
         type(ident) is not int or not 1 <= ident <= MAX_ID
         for scope in (entity_ids, account_ids)
@@ -82,36 +175,21 @@ def register_page(
         selected = selected.filter(review.code.in_(codes))
     if entity_ids is not None:
         selected = selected.filter(review.entity_id.in_(entity_ids))
+    page_flags = selected
     if account_ids is not None:
         observed = db.query(m.BankObservation.id).filter(
             m.BankObservation.account_id.in_(account_ids)
         )
-        selected = selected.filter(oid.in_(observed))
-    # Stream the grouped scan in cursor order. Only the current observation,
-    # per-code totals and one page of IDs need to survive a history-wide read.
-    by_type = Counter()
-    ids = []
-    unlinked = distinct = multiple_types = multiple_flags = 0
-    counts = (
-        selected.with_entities(oid, review.code, func.count())
-        .group_by(oid, review.code)
-        .order_by(oid, review.code)
-        .yield_per(256)
+        # The open index is sparse. Probe just its linked observations, not
+        # every row ever posted to the requested bank accounts.
+        selected = selected.filter(
+            observed.filter(m.BankObservation.id == oid).exists()
+            if status == "open"
+            else oid.in_(observed)
+        )
+    by_type, distinct, unlinked, multiple_types, multiple_flags, ids = (
+        _selected_reviews(selected, status, after_id, limit, counts_only)
     )
-    for ident, matches in groupby(counts, itemgetter(0)):
-        types = flags = 0
-        for _, code, count in matches:
-            by_type[code] += count
-            types += 1
-            flags += count
-        if ident is None:
-            unlinked = flags
-            continue
-        distinct += 1
-        multiple_types += types > 1
-        multiple_flags += flags > 1
-        if not counts_only and ident > after_id and len(ids) <= limit:
-            ids.append(ident)
     summary = dict(
         book_digest=stamp,
         snapshot_utc=datetime.now(timezone.utc).isoformat(),
@@ -124,11 +202,25 @@ def register_page(
     )
     if counts_only:
         return summary
+    if compact:
+        from app.portfolio.runtime import compact_page
+
+        compact_page(
+            summary,
+            "transaction-register",
+            [f"transactions/*/observation/{field}" for field in _SOURCE_FIELDS],
+            after_id,
+            limit,
+            codes=codes,
+            status=status or "",
+            entity_ids=entity_ids,
+            account_ids=account_ids,
+        )
     if not ids:
         return {**summary, "transactions": [], "next_after_id": None}
     groups = defaultdict(list)
     for rid, ident, code in (
-        selected.with_entities(review.id, oid, review.code)
+        page_flags.with_entities(review.id, oid, review.code)
         .filter(oid.in_(ids[:limit]))
         .order_by(review.id)
     ):
@@ -150,17 +242,14 @@ def register_page(
 
     payees = slots(db, ids[:limit])
     page = []
-    for obs in (
-        db.query(m.BankObservation)
-        .filter(m.BankObservation.id.in_(ids[:limit]))
-        .order_by(m.BankObservation.id)
-    ):
+    for obs in _observations(db, ids[:limit], compact):
+        ident = obs["id"]
         page.append(
             {
-                "observation": values(obs),
-                "payee": payees.get(obs.id),
-                "selected_flags": groups[obs.id],
-                "all_open_flags": open_flags[obs.id],
+                "observation": obs,
+                "payee": payees.get(ident),
+                "selected_flags": groups[ident],
+                "all_open_flags": open_flags[ident],
             }
         )
     return {
@@ -198,18 +287,35 @@ def mappings(db, account_id=None, property_id=None, alias=None, as_of=None):
     ]
 
 
-def family_rows(db, state, projections=None):
-    obs = state["observation"]
-    oid = obs["id"]
-    ids = state["event_ids"]
-    account = get(db, Account, obs["account_id"])
+def _account_details(db, account_id):
+    account = get(db, Account, account_id)
     scope = get(db, m.AccountScope, account.id)
-    yield "Account", None, {
+    return {
         "account_id": account.id,
         "account_name": account.name,
         "entity_id": scope.entity_id,
         "entity_name": get(db, m.Entity, scope.entity_id).name,
     }
+
+
+@cache
+def _workpaper_statement():
+    """Reuse the self-join across families, binding the observation per call."""
+    revision = aliased(Record)
+    oid = bindparam("oid")
+    return (
+        select(Record, revision.id)
+        .outerjoin(revision, revision.supersedes_id == Record.id)
+        .where(or_(Record.observation_id == oid, Record.related_observation_id == oid))
+        .order_by(Record.id)
+    )
+
+
+def family_rows(db, state, projections=None, *, account=None):
+    obs = state["observation"]
+    oid = obs["id"]
+    ids = state["event_ids"]
+    yield "Account", None, account or _account_details(db, obs["account_id"])
     for review in state["reviews"]:
         yield "Review", review["event_id"], review
     from app.models.audit import AuditLog
@@ -298,13 +404,7 @@ def family_rows(db, state, projections=None):
             "document": values(doc),
             "locations": [values(r) for r in locations[doc.id]],
         }
-    revision = aliased(Record)
-    for record, successor in (
-        db.query(Record, revision.id)
-        .outerjoin(revision, revision.supersedes_id == Record.id)
-        .filter(or_(Record.observation_id == oid, Record.related_observation_id == oid))
-        .order_by(Record.id)
-    ):
+    for record, successor in db.execute(_workpaper_statement(), {"oid": oid}):
         yield "Workpaper revision", None, {
             **values(record),
             "superseded_by": successor,
@@ -406,6 +506,11 @@ def write_register(db, target, codes=None, status="open", expected=None):
             )
         cells = []
         for val in row:
+            # Leave sparse proof columns empty and let the write-only
+            # worksheet emit numbers directly. Text must remain literal.
+            if not header and not isinstance(val, str):
+                cells.append(val)
+                continue
             if isinstance(val, str):
                 val = ILLEGAL_CHARACTERS_RE.sub(lambda m: ascii(m[0])[1:-1], val)
             cell = WriteOnlyCell(ws, value=val)
@@ -424,12 +529,15 @@ def write_register(db, target, codes=None, status="open", expected=None):
 
     for i in range(0, len(ids), 50):
         payees = slots(db, ids[i : i + 50])
+        accounts = {}
         for state, projections in observation_packets(db, ids[i : i + 50]):
             obs = state["observation"]
             oid = obs["id"]
             payee = payees.get(oid, {})
-            acct = get(db, Account, obs["account_id"])
-            entity = get(db, m.Entity, get(db, m.AccountScope, acct.id).entity_id)
+            account_id = obs["account_id"]
+            if account_id not in accounts:
+                accounts[account_id] = _account_details(db, account_id)
+            account = accounts[account_id]
             flags = ", ".join(f"{c} #{r}" for r, c in groups[oid])
             opened = ", ".join(
                 f"{r['code']} #{r['id']}"
@@ -442,8 +550,8 @@ def write_register(db, target, codes=None, status="open", expected=None):
                     oid,
                     obs["event_id"],
                     obs["date"],
-                    acct.name,
-                    entity.name,
+                    account["account_name"],
+                    account["entity_name"],
                     obs["amount_cents"],
                     obs["description"][:12000],
                     obs["reference"],
@@ -470,7 +578,9 @@ def write_register(db, target, codes=None, status="open", expected=None):
                     )
 
             proof("Observation", obs["event_id"], obs)
-            for kind, event_id, record in family_rows(db, state, projections):
+            for kind, event_id, record in family_rows(
+                db, state, projections, account=account
+            ):
                 proof(kind, event_id, record)
     standalone = db.query(m.ReviewItem).filter(m.ReviewItem.observation_id.is_(None))
     if status:

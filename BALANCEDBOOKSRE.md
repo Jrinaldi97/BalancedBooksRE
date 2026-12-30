@@ -4,9 +4,9 @@ An independently modified, single-user Mac fork of SlowBooks Pro 2026 for real-e
 
 ## Current Mac release
 
-[BBRE 2.36.1](docs/releases/2.36.1.md) and the matching [local plugin](plugins/bbre) use SQLite revision `bb0011`. Ask the native Mac plugin to create and verify an encrypted recovery backup. Each run checks a restore using the bundled app. Upgrading from 2.36.0 requires no migration. Reclaiming file space is a separate [verified copy operation](docs/portfolio-proof-storage.md).
+[BBRE 2.36.2](docs/releases/2.36.2.md) and the matching [local plugin](plugins/bbre) use revision `bb0012`. Back up the company before upgrading. On first open, the Mac app updates the SQLite indexes. Freed pages are reusable. Reclaiming disk space is a separate [verified copy operation](docs/portfolio-proof-storage.md).
 
-Start a fresh ChatGPT Desktop or Codex connection. Use `context(projection="compact")` to confirm the selected company and controls. Use `context(projection="identity")` for a quick recheck and the exact connection guard for writes. See [operation recovery](plugins/bbre/skills/balancedbooksre/references/operations.md) and the [reporting guide](plugins/bbre/skills/balancedbooksre/references/reporting.md).
+Start a fresh ChatGPT Desktop or Codex connection. Use `context(projection="startup")` to check the company, controls and available commands together. Use `context(projection="identity")` for a quick recheck and the exact connection guard for writes. See [operation recovery](plugins/bbre/skills/balancedbooksre/references/operations.md) and the [reporting guide](plugins/bbre/skills/balancedbooksre/references/reporting.md).
 
 ## Everyday use
 

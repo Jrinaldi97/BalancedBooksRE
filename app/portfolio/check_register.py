@@ -8,11 +8,12 @@ from collections import Counter, defaultdict
 from datetime import date
 import re
 
-from sqlalchemy import func, literal_column, null, select, true, union_all
+from sqlalchemy import func, null, select, union_all
 
 from app.portfolio import models as m
 from app.portfolio.agent_exports import book_digest
-from app.portfolio.payees import slots
+from app.portfolio.observation_state import observation_roots
+from app.portfolio.payees import eligible_source_statuses, slots
 from app.portfolio.reports import read_snapshot
 from app.portfolio.service import fail, get
 
@@ -60,34 +61,15 @@ def _payee(slot):
     return result
 
 
-def _family(ids):
+def _family(ids, *, postgres=False):
     """Follow indexed observation references and their correction descendants.
 
     UNION deduplicates shared roots, including an event that names both a
     single observation and a batch. Paired observations and funding sources
     do not, by themselves, link their own documents to this check.
     """
-    obs, event = m.BankObservation, m.Event
-    key = literal_column("'$.observation_id'")
-    scalar = func.json_extract(event.source, key)
-    batch = literal_column("'$.observation_ids'")
-    plural = func.json_each(event.source, batch).table_valued("value", "type")
-    roots = union_all(
-        select(obs.id.label("oid"), obs.event_id.label("eid")).where(
-            obs.id.in_(ids), obs.event_id.is_not(None)
-        ),
-        select(scalar, event.id).where(
-            scalar.in_(ids), func.json_type(event.source, key) == "integer"
-        ),
-        select(plural.c.value, event.id)
-        .select_from(event)
-        .join(plural, true())
-        .where(
-            func.json_type(event.source, batch) == "array",
-            plural.c.type == "integer",
-            plural.c.value.in_(ids),
-        ),
-    ).subquery()
+    event = m.Event
+    roots = observation_roots(ids, postgres=postgres, strict=True)
     family = select(roots.c.oid, roots.c.eid).cte("check_events", recursive=True)
     return family.union(
         select(family.c.oid, event.id).join_from(
@@ -98,7 +80,7 @@ def _family(ids):
 
 def _references(db, ids):
     """Fetch page evidence in batches. No document names, locations or file reads."""
-    family = _family(ids)
+    family = _family(ids, postgres=db.get_bind().dialect.name == "postgresql")
     link = m.DocumentLink
     documents = defaultdict(list)
     counts = Counter()
@@ -292,12 +274,7 @@ def register(
             func.lower(func.trim(obs.payment_rail, _SPACE)).in_(("check", "cheque")),
             obs.status.in_(("imported", "posted")),
             obs.amount_cents != 0,
-            *(
-                func.lower(
-                    func.trim(func.coalesce(obs.source[key].as_string(), ""), _SPACE)
-                ).notin_(("pending", "declined"))
-                for key in ("activity_status", "status", "transaction_status")
-            ),
+            eligible_source_statuses(),
         )
     )
     if entity_id is not None:

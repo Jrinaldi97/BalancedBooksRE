@@ -2,6 +2,18 @@
 
 The local MCP adapter keeps all calls on authenticated loopback HTTP. This change retains existing transaction locks, per-entity revisions, immutable posting rules and exact key/content idempotency. It does not post or remediate live company data.
 
+## Opening a connection
+
+For BBRE 2.36.2 use `context(projection="startup")` or `GET /api/portfolio/context?projection=startup`. This extends compact context with `command_schemas` (the same operations and digest as names-only discovery) and `expected_connection` from the same company read. Check the selected company and build. Fetch the specific command schemas you need before preparing a change. Recheck the live binding with `context(projection="identity")` before sending it. Existing full, compact and identity projections are still available.
+
+The packaged stdio client can list tools while the service opens. Discovery alone does not verify a connection. Calls wait for setup and retain the listener identity and authorization checks. For `native_connection_unavailable` with `execution_state="not_sent"`, reconnect and check the company. Distinguish this from an unknown outcome after dispatch.
+
+## Compact pages
+
+The optional `projection="compact"` on `transaction_register` and `verification_export` retains the original pagination and book digest. Register pages leave out `source`, `source_key` and `fingerprint` on each observation. Verification pages leave out review `detail` and `resolution` after computing the complete state digest. The response identifies omitted paths using `*` for array elements. Use `full_result_ref` on the same authenticated local API, or request the same cursor and filters through MCP with `projection="full"` and the original `expected_book_digest`. Restart a stale export. Counts-only register reads have no rows to shorten.
+
+A compact `overview` preserves management totals, bank attribution controls, review count, scope and notes. Its full result link repeats the dates and filters. This is a fresh report without a pinned revision.
+
 ## Recovery and execution state
 
 `BALANCEDBOOKS_TIMEOUT_SECONDS` sets the adapter HTTP timeout, from 1 through 3600 seconds; the default is 600 seconds. A timeout, disconnect, server error (HTTP 5xx) or malformed response during a mutation raises a structured `unknown_outcome` tool error. The adapter does not automatically issue another mutation or log the raw exception, token or request body.

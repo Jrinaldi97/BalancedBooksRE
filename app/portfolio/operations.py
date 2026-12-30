@@ -61,7 +61,7 @@ def authorize(db, authority, operation):
 
 def admission(db, payload, authority, actor):
     from app.portfolio import service as svc
-    from app.portfolio.routes import commands
+    from app.portfolio.routes import schema_digest
 
     if db.get_bind().dialect.name != "sqlite":
         svc.fail(
@@ -83,7 +83,7 @@ def admission(db, payload, authority, actor):
         svc.fail(
             "idempotency_conflict", "This retry key was used for different contents"
         )
-    current_schema = svc.digest(commands())
+    current_schema = schema_digest()
     runtime.check_connection(db, payload.expected_connection, current_schema)
     if old or row:
         return operation_status(db, payload.key), False
@@ -137,13 +137,12 @@ def guard_reserved_request(db, command, request_digest):
             "This accepted request was cancelled or rejected; inspect its durable status",
         )
     # Direct same-key recovery must retain the accepted identity and permissions.
-    from app.portfolio.routes import commands
-    from app.portfolio.service import digest
+    from app.portfolio.routes import schema_digest
 
     runtime.check_connection(
         db,
         runtime.ConnectionExpectation.model_validate(row.binding),
-        lambda: digest(commands()),
+        schema_digest,
     )
     authorize(db, row.authorization, command.operation)
 

@@ -271,3 +271,44 @@ def test_throttled_usage_is_stored_as_naive_utc(client, db_session):
     assert abs(
         datetime.now(timezone.utc).replace(tzinfo=None) - written[0]
     ) < timedelta(minutes=1)
+
+
+def test_polling_rechecks_current_principal_without_selecting_secrets(wal_token_store):
+    from app.services.api_token_service import generate_token, hash_token, resolve
+
+    engine, factory, first = wal_token_store
+    second = generate_token()
+    with factory() as db:
+        db.add(
+            ApiToken(
+                label="another",
+                role="bookkeeper",
+                token_hash=hash_token(second),
+                token_hint=second[:10],
+            )
+        )
+        db.commit()
+    assert resolve(first)["role"] == "readonly"
+    assert resolve(second)["label"] == "another"
+    statements = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe(_conn, _cur, sql, *_args):
+        if "FROM api_tokens" in sql:
+            statements.append(sql)
+
+    with factory() as db:
+        db.query(ApiToken).filter_by(label="another").update({"role": "readonly"})
+        db.commit()
+    for token, expected in (
+        (first, {"label": "polling", "role": "readonly"}),
+        (second, {"label": "another", "role": "readonly"}),
+        (generate_token(), None),
+    ):
+        assert resolve(token) == expected
+    assert len(statements) == 3
+    for sql in statements:
+        selected, predicate = sql.split("FROM api_tokens")
+        assert "token_hash" not in selected and "token_hint" not in selected
+        assert "token_hash" in predicate and "is_active" in predicate
+        assert hash_token(first) not in sql and hash_token(second) not in sql

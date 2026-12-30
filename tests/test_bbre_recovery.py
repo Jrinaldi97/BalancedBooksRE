@@ -109,7 +109,7 @@ def book(tmp_path):
         INSERT INTO settings VALUES ('company_session_id','sample');
         CREATE TABLE api_tokens (label, is_active, role, token_hash);
         CREATE TABLE alembic_version (version_num);
-        INSERT INTO alembic_version VALUES ('bb0011');
+        INSERT INTO alembic_version VALUES ('bb0012');
         CREATE TABLE re_agent_operations(status);
         CREATE TABLE transactions(id INTEGER PRIMARY KEY);
         CREATE TABLE children(parent INTEGER REFERENCES transactions(id));
@@ -326,3 +326,99 @@ def test_restore_script_syntax_and_no_overwrite(tmp_path):
     )
     assert result.returncode != 0 and app.read_text() == "keep"
     assert not (tmp_path / "Library").exists()
+
+
+def test_status_checks_the_same_private_archive_through_publication(
+    native, monkeypatch
+):
+    path = native.root / "sample.zip"
+    path.write_bytes(b"first")
+    path.chmod(0o600)
+    checksum = kit.digest(path)
+    assert recovery._archive_matches(path, 5, checksum)
+    path.chmod(0o644)
+    assert not recovery._archive_matches(path, 5, checksum)
+    path.chmod(0o600)
+    alias = native.root / "alias.zip"
+    alias.hardlink_to(path)
+    assert not recovery._archive_matches(path, 5, checksum)
+    alias.unlink()
+    alias.symlink_to(path)
+    assert not recovery._archive_matches(alias, 5, checksum)
+    alias.unlink()
+    os.mkfifo(alias)
+    assert not recovery._archive_matches(alias, 5, checksum)
+    alias.unlink()
+    read = recovery.file_digest
+
+    def replace(stream, name):
+        value = read(stream, name)
+        alias.write_bytes(b"other")
+        alias.chmod(0o600)
+        alias.replace(path)
+        return value
+
+    monkeypatch.setattr(recovery, "file_digest", replace)
+    assert not recovery._archive_matches(path, 5, checksum)
+
+
+def test_password_location_requires_private_metadata_without_reading(
+    native, monkeypatch
+):
+    native.passwords.mkdir(mode=0o700)
+    path = native.passwords / "key.txt"
+    path.touch(mode=0o600)
+    monkeypatch.setattr(Path, "open", lambda *a, **kw: pytest.fail("opened password"))
+    assert recovery._password_location(path) == str(path)
+    path.chmod(0o640)
+    assert recovery._password_location(path) is None
+    path.chmod(0o600)
+    native.passwords.chmod(0o755)
+    assert recovery._password_location(path) is None
+    native.passwords.chmod(0o700)
+    alias = native.passwords / "linked"
+    alias.hardlink_to(path)
+    assert recovery._password_location(path) is None
+    alias.unlink()
+    alias.symlink_to(path)
+    assert recovery._password_location(alias) is None
+
+
+def test_receipt_reopens_after_atomic_stage_change(native, monkeypatch):
+    receipt = native.root / "stage.json"
+    finished = {"status": "failed", "stage": "snapshot"}
+    recovery._save(receipt, {"status": "running"})
+    original = os.open
+    changed = False
+
+    def update_after_open(path, *args, **kwargs):
+        nonlocal changed
+        fd = original(path, *args, **kwargs)
+        if not changed and path == receipt:
+            changed = True
+            recovery._save(receipt, finished)
+        return fd
+
+    monkeypatch.setattr(os, "open", update_after_open)
+    assert native._status(receipt, native.root / "active") == finished
+    assert changed
+    (native.root / "alias").hardlink_to(receipt)
+    with pytest.raises(ValueError):
+        native._status(receipt, native.root / "active")
+
+
+def test_status_rereads_receipt_after_lock_handoff(native, monkeypatch):
+    receipt = native.root / "stage.json"
+    lock = native.root / "active"
+    lock.write_text("different-key")
+    lock.chmod(0o600)
+    finished = {"status": "failed", "stage": "snapshot"}
+    recovery._save(receipt, {"status": "running"})
+
+    def handoff(path, create):
+        assert path == lock and not create
+        recovery._save(receipt, finished)
+        return None
+
+    monkeypatch.setattr(recovery, "_lock", handoff)
+    assert native._status(receipt, lock) == finished

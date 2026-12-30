@@ -1,6 +1,7 @@
 """Bounded agent response projections and optional connection preconditions."""
 
 from copy import deepcopy
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 import sys
@@ -84,12 +85,19 @@ def _build_identity():
 BUILD_IDENTITY = _build_identity()
 
 
-def company_session_id(db):
+@lru_cache(maxsize=1)
+def _session_lookup():
+    from sqlalchemy import select
     from app.models.settings import Settings
     from app.services.auth import COMPANY_SESSION_SETTING
 
-    row = db.query(Settings).filter_by(key=COMPANY_SESSION_SETTING).first()
-    return row.value if row else None
+    return select(Settings.value).where(Settings.key == COMPANY_SESSION_SETTING)
+
+
+def company_session_id(db):
+    # Read the current scalar even if a Settings instance is already loaded.
+    # An old ORM identity must never satisfy the write precondition.
+    return db.execute(_session_lookup()).scalar_one_or_none()
 
 
 def connection_binding(session_id, schema_digest):
@@ -147,18 +155,44 @@ def _mark_projection(result, omitted, reference):
     return result
 
 
+def compact_page(result, endpoint, omitted, after_id, limit, **filters):
+    """Bind even the first full-page link to the revision that produced it."""
+    from urllib.parse import urlencode
+
+    params = {
+        "after_id": after_id,
+        "limit": limit,
+        "expected_book_digest": result["book_digest"],
+        **{k: v for k, v in filters.items() if v is not None},
+    }
+    # An empty scope cannot be expressed as a query string. Never return a
+    # link that could expand it to the entire book.
+    if any(value == [] for value in params.values()):
+        raise ValueError("Cannot construct an unscoped page reference")
+    reference = f"/api/portfolio/{endpoint}?" + urlencode(params, doseq=True)
+    return _mark_projection(result, omitted, reference)
+
+
+def _project_reviews(result, key, omitted):
+    reviews = [review.copy() for review in result[key]]
+    result[key] = reviews
+    for i, review in enumerate(reviews):
+        _omit(review, ("detail", "resolution"), f"{key}/{i}", omitted)
+
+
 def project_state(state, projection):
     if projection == "full":
         return state
-    result = deepcopy(state)
+    # Raw evidence may dwarf the retained fields. Remove it from shallow
+    # copies before taking the independent copy of this response.
+    result = {**state, "observation": state["observation"].copy()}
     omitted = []
     _omit(result["observation"], ("source",), "observation", omitted)
-    for i, review in enumerate(result["reviews"]):
-        _omit(review, ("detail", "resolution"), f"reviews/{i}", omitted)
+    _project_reviews(result, "reviews", omitted)
     # Retain every financial component and both basis residuals; the digest is
     # always the full state digest, not a digest of the shortened response.
     return _mark_projection(
-        result,
+        deepcopy(result),
         omitted,
         f"/api/portfolio/observations/{state['observation']['id']}/state?as_of={state['as_of']}",
     )
@@ -167,14 +201,14 @@ def project_state(state, projection):
 def project_event(detail, projection):
     if projection == "full":
         return detail
-    result = deepcopy(detail)
+    result = {**detail, "event": detail["event"].copy()}
     omitted = []
     _omit(result["event"], ("source", "rationale"), "event", omitted)
     for collection in ("reviews_created", "reviews_resolved"):
-        for i, review in enumerate(result.get(collection, [])):
-            _omit(review, ("detail", "resolution"), f"{collection}/{i}", omitted)
+        if collection in result:
+            _project_reviews(result, collection, omitted)
     return _mark_projection(
-        result, omitted, f"/api/portfolio/events/{detail['event']['id']}"
+        deepcopy(result), omitted, f"/api/portfolio/events/{detail['event']['id']}"
     )
 
 

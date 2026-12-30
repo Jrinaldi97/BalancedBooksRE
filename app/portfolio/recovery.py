@@ -7,7 +7,7 @@ archive. A killed worker can never leave a lock that looks live indefinitely.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -23,10 +23,18 @@ from app.portfolio.private_files import private_text
 from app.portfolio.recovery_kit import (
     BackupError,
     build,
-    digest,
     private_folder,
     require,
 )
+
+
+def _sync_folder(folder):
+    # A durable completion receipt must not precede publication of its files.
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _save(path, receipt):
@@ -37,8 +45,22 @@ def _save(path, receipt):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        _sync_folder(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def _receipt(path):
+    # An atomic stage update can unlink the previous descriptor between
+    # open and fstat. Reopen the receipt, keeping every private file check.
+    for attempt in range(3):
+        try:
+            payload = private_text(path)
+            break
+        except ValueError:
+            if attempt == 2:
+                raise
+    return json.loads(payload)
 
 
 def _lock(path, create):
@@ -75,6 +97,50 @@ def _publish(temporary, target):
     with temporary.open("rb") as stream:
         os.fsync(stream.fileno())
     os.link(temporary, target, follow_symlinks=False)
+
+
+def _private_regular(info):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and info.st_nlink == 1
+        and not info.st_mode & 0o077
+    )
+
+
+def _archive_matches(path, size, checksum):
+    # Hash one verified descriptor. A path replaced while a large backup is
+    # being checked must not get the old archive's successful receipt.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            start = os.fstat(fd)
+            if not _private_regular(start) or start.st_size != size:
+                return False
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                if file_digest(stream, "sha256").hexdigest() != checksum:
+                    return False
+            end = path.lstat()
+            return (
+                _private_regular(end)
+                and os.path.samestat(start, end)
+                and start.st_size == end.st_size
+                and start.st_mtime_ns == end.st_mtime_ns
+                and start.st_ctime_ns == end.st_ctime_ns
+            )
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _password_location(path):
+    # The password can have been saved and removed. Never read it to poll.
+    try:
+        private_folder(path.parent)
+        return str(path) if _private_regular(path.lstat()) else None
+    except (BackupError, OSError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -141,15 +207,18 @@ class NativeRecovery:
     def _status(self, receipt, lock):
         if not receipt.exists():
             return {"status": "not_found"}
-        result = json.loads(private_text(receipt))
+        result = _receipt(receipt)
         if result["status"] == "running":
             fd = _lock(lock, False)
             if fd is not None:
                 os.close(fd)
-                result = json.loads(private_text(receipt))
                 live = False
             else:
                 live = private_text(lock) == receipt.stem
+            if not live:
+                # This job can finish and hand the lock to a different key
+                # between the first receipt read and the ownership check.
+                result = _receipt(receipt)
             if result["status"] == "running" and not live:
                 return {
                     "status": "interrupted",
@@ -164,26 +233,15 @@ class NativeRecovery:
             private_folder(self.archives)
             archive = self.archives / (name + ".zip")
             password = self.passwords / (name + ".txt")
-            if (
-                archive.is_symlink()
-                or not archive.is_file()
-                or archive.stat().st_size != result["archive_bytes"]
-                or digest(archive) != result["sha256"]
-            ):
+            if not _archive_matches(archive, result["archive_bytes"], result["sha256"]):
                 return {
                     "status": "archive_unavailable",
                     "sha256": result["sha256"],
-                    "detail": "The verified archive has moved or changed. Check your saved copy.",
+                    "detail": "Check the saved archive, its checksum and owner-only permissions.",
                 }
             result.update(
                 archive_path=str(archive),
-                password_path=(
-                    str(password)
-                    if not self.passwords.is_symlink()
-                    and password.is_file()
-                    and not password.is_symlink()
-                    else None
-                ),
+                password_path=_password_location(password),
                 guidance="Store the password separately in a password manager. Never send the password or store it with the ZIP. Save an off-device copy of the ZIP and its SHA-256.",
             )
         return result
@@ -206,6 +264,7 @@ class NativeRecovery:
                 return self._status(receipt, lock)
             for directory in (self.archives, self.passwords):
                 private_folder(directory, create=True)
+            _sync_folder(self.root)
             os.ftruncate(fd, 0)
             os.write(fd, receipt.stem.encode())
             result = {"status": "running", "stage": "starting"}
@@ -262,7 +321,10 @@ class NativeRecovery:
                 except BaseException:
                     password.unlink()
                     raise
-                _save(receipt, {"status": "completed", "name": name, **result})
+            # Drop the staging links before reporting successful publication.
+            _sync_folder(self.passwords)
+            _sync_folder(self.archives)
+            _save(receipt, {"status": "completed", "name": name, **result})
         except Exception as exc:
             if published:
                 # Both files exist. Keep completed or interrupted status even

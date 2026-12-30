@@ -5,6 +5,10 @@ Notable changes between releases. Format roughly follows
 used during development is captured here so the README can stay focused
 on what the software does, not on what sprint shipped what.
 
+## BalancedBooksRE 2.36.2 — December 30, 2026
+
+The [Mac app and local plugin](docs/releases/2.36.2.md) combine company checks and command discovery in one call. Register, payee and statement reads do less work. SQLite revision `bb0012` updates the read indexes and makes the released pages available for reuse. Native credentials and recovery receipts get additional file checks.
+
 ## BalancedBooksRE 2.36.1 — December 30, 2026
 
 The [Mac plugin](docs/releases/2.36.1.md) creates a company-bound AES-256 recovery ZIP and tests a restore in a clean local folder. Reconnect and check the same backup key to recover an interrupted response. Store the separate password securely. SQLite revision `bb0011` and all accounting commands remain unchanged.

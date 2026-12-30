@@ -1,6 +1,8 @@
 """Exercise the SDK boundary, including what actually reaches Codex over stdio."""
 
 import asyncio
+from contextlib import ExitStack
+from concurrent.futures import Future
 import http.client
 import json
 import os
@@ -223,6 +225,47 @@ def test_client_cancellation_during_preflight_stops_late_write(monkeypatch):
     assert not attempts
 
 
+@pytest.mark.parametrize("error", [RuntimeError("private"), TimeoutError("private")])
+def test_native_setup_failure_is_not_a_dispatch(monkeypatch, error):
+    startup = Future()
+    startup.set_exception(error)
+    monkeypatch.setattr(adapter, "native_startup", startup)
+    monkeypatch.setattr(
+        adapter, "configuration", lambda: pytest.fail("credential read")
+    )
+    failure = _failure(
+        _call("command", {"operation": "example", "key": "one-only", "data": {}})
+    )
+    assert failure["code"] == "native_connection_unavailable"
+    assert failure["execution_state"] == "not_sent"
+    assert "private" not in json.dumps(failure)
+    assert error.__traceback__ is None  # No retained request frames.
+
+
+def test_cancelled_setup_wait_never_reads_the_credential(monkeypatch):
+    waiting, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def wait(timeout):
+        waiting.set()
+        assert release.wait(timeout)
+
+    async def exercise():
+        work = asyncio.create_task(adapter.command("example", "same-key", {}))
+        try:
+            assert await asyncio.to_thread(waiting.wait, 5)
+            work.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        finally:
+            release.set()
+
+    monkeypatch.setattr(adapter, "native_startup", SimpleNamespace(exception=wait))
+    monkeypatch.setattr(adapter, "configuration", lambda: attempts.append("credential"))
+    asyncio.run(exercise())
+    assert attempts == []
+
+
 @pytest.mark.parametrize(
     "content", [b"rejected private", b'{"detail":"credential private"}']
 )
@@ -375,17 +418,19 @@ def test_stdio_discovery_identity_and_validated_receipt(tmp_path):
     )
 
     async def exercise():
-        with (tmp_path / "stderr.log").open("w") as log:
+        with (tmp_path / "stderr.log").open("w") as log, ExitStack() as lock:
+            # An existing process may still be setting up the book. Tool
+            # discovery must work without acquiring its lock or a credential.
+            lock.enter_context(native._startup_lock(tmp_path))
             async with stdio_client(params, errlog=log) as streams:
                 async with ClientSession(*streams) as session:
                     await session.initialize()
                     tools = {t.name: t for t in (await session.list_tools()).tools}
-                    assert (
-                        "identity"
-                        in tools["context"].inputSchema["properties"]["projection"][
-                            "enum"
-                        ]
+                    assert {"identity", "startup"} <= set(
+                        tools["context"].inputSchema["properties"]["projection"]["enum"]
                     )
+                    assert not (tmp_path / "ai-connection.token").exists()
+                    lock.close()
 
                     async def call(tool, arguments):
                         result = await session.call_tool(tool, arguments)
@@ -394,11 +439,20 @@ def test_stdio_discovery_identity_and_validated_receipt(tmp_path):
                         assert "\n" not in result.content[0].text
                         return json.loads(result.content[0].text)
 
+                    startup = await call("context", {"projection": "startup"})
                     context = await call("context", {"projection": "compact"})
                     identity = await call("context", {"projection": "identity"})
                     connection = identity["connection"]
                     assert connection["company_file"] == "portfolio.db"
                     guard = identity["expected_connection"]
+                    assert startup == {
+                        **context,
+                        "projection": "startup",
+                        "expected_connection": guard,
+                        "command_schemas": await call(
+                            "command_schemas", {"names_only": True}
+                        ),
+                    }
                     assert all(
                         context["connection"][key] == guard[key]
                         for key in ("company_session_id", "command_schema_digest")
@@ -443,3 +497,34 @@ def test_stdio_discovery_identity_and_validated_receipt(tmp_path):
                     )
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=90))
+
+
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("context", {"projection": "startup"}),
+        ("transaction_register", {"projection": "compact"}),
+        ("transaction_register", {"counts_only": True}),
+        ("verification_export", {"projection": "compact"}),
+        (
+            "overview",
+            {"start": "2026-01-01", "end": "2026-01-31", "projection": "compact"},
+        ),
+    ],
+)
+def test_older_listener_cannot_silently_expand_a_requested_view(
+    monkeypatch, name, arguments
+):
+    calls = _transport(
+        monkeypatch, 200, b'{"transactions":[{"source":"private"}],"flags":1}'
+    )
+    error = _failure(_call(name, arguments))
+    assert error["code"] == "unsupported_projection"
+    assert "private" not in json.dumps(error)
+    assert len(calls) == 1
+
+
+def test_counts_only_has_no_projection_marker_or_transactions(monkeypatch):
+    _transport(monkeypatch, 200, b'{"flags":0}')
+    data = _call("transaction_register", {"counts_only": True, "projection": "compact"})
+    assert json.loads(data[0].text) == {"flags": 0}

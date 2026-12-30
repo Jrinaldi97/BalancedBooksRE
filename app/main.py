@@ -1013,6 +1013,24 @@ app.add_middleware(
 if FORCE_HTTPS:
     app.add_middleware(HTTPSRedirectMiddleware)
 
+
+# Every native tool request first verifies this listener on the same socket.
+# Register the public probe before the API routers so a fresh proof need not
+# traverse every unrelated route. Keep it behind the normal middleware.
+@app.get("/health")
+async def health_check(request: Request):
+    """Liveness probe. Always on, no auth. Used by load balancers,
+    k8s probes, and uptime monitors."""
+    result = {"status": "ok", "version": app.version}
+    if getattr(app.state, "native_listener", None):
+        result["native_listener"] = app.state.native_listener
+        challenge = request.headers.get("X-BBRE-Challenge", "")
+        sign = getattr(app.state, "native_proof", None)
+        if sign and _re.fullmatch("[0-9a-f]{64}", challenge):
+            result["native_proof"] = sign(challenge)
+    return result
+
+
 # Phase 9.7: Auth routes MUST be included (they're exempt from the session gate)
 from app.portfolio.routes import router as portfolio_router  # noqa: E402
 
@@ -1182,20 +1200,6 @@ index_path = Path(__file__).parent.parent / "index.html"
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return FileResponse(static_dir / "favicon.ico")
-
-
-@app.get("/health")
-async def health_check(request: Request):
-    """Liveness probe. Always on, no auth. Used by load balancers,
-    k8s probes, and uptime monitors."""
-    result = {"status": "ok", "version": app.version}
-    if getattr(app.state, "native_listener", None):
-        result["native_listener"] = app.state.native_listener
-        challenge = request.headers.get("X-BBRE-Challenge", "")
-        sign = getattr(app.state, "native_proof", None)
-        if sign and _re.fullmatch("[0-9a-f]{64}", challenge):
-            result["native_proof"] = sign(challenge)
-    return result
 
 
 @app.get("/")

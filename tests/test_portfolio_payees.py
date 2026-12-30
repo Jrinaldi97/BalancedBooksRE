@@ -123,6 +123,84 @@ def test_round_trip_and_stale_guards(portfolio):
         run(db, "assign_payee", **assign(db, oid, pid))
 
 
+def test_concurrent_books_keep_query_bindings_and_results_private(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.database import Base
+    from app.portfolio.payees import _observation_template
+    from tests.test_portfolio_runtime import synthetic_observations
+
+    barrier = Barrier(2, timeout=15)
+
+    def check(index):
+        company = tmp_path / f"company-{index}.db"
+        engine = create_engine(f"sqlite:///{company}")
+        try:
+            Base.metadata.create_all(engine)
+            label = f"Supplier {index}"
+            with Session(engine) as db:
+                _, _, ids = synthetic_observations(db, 3)
+                pid = create(db)
+                run(
+                    db,
+                    "update_payee",
+                    payee_id=pid,
+                    expected_revision=1,
+                    display_name=label,
+                    evidence="Current supplier name",
+                )
+                run(db, "assign_payee", **assign(db, ids[index], pid, revision=2))
+                db.commit()
+            with Session(engine) as db:
+                barrier.wait()
+                for width in (1, 3, 2, 3):
+                    requested = [ids[index]] if width == 1 else ids[:width]
+                    found = slots(db, requested)
+                    assert set(found) == set(requested)
+                    assert found[ids[index]]["display_name"] == label
+                    found[ids[index]]["display_name"] = "Caller mutation"
+                    eligible = register(db, status="confirmed", payee_id=pid)
+                    (row,) = eligible["transactions"]
+                    assert row["observation_id"] == ids[index]
+                    assert row["payee"]["display_name"] == label
+                    assert register(db, counts_only=True)["observations"] == 3
+        finally:
+            engine.dispose()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(check, (0, 1)))
+    for profiles in (False, True):
+        template, _ = _observation_template(profiles)
+        assert template.session is None
+
+
+def test_missing_status_never_masks_an_excluded_provider_status(portfolio):
+    db, _, bank, *_ = portfolio
+    sources = [
+        {},
+        {"activity_status": None, "status": None},
+        {"transaction_status": "posted"},
+        {"status": None, "activity_status": " PENDING "},
+        {"activity_status": "posted", "status": "\tDeclined\n"},
+        {"status": "posted", "transaction_status": "pending\u00a0"},
+    ]
+    ids = bank_rows(
+        db,
+        bank,
+        [{"date": "2026-03-01", "amount_cents": 100 + i} for i in range(len(sources))],
+    )
+    for oid, source in zip(ids, sources, strict=True):
+        db.get(m.BankObservation, oid).source = source
+    db.flush()
+    assert set(slots(db, ids)) == set(ids[:3])
+    assert [r["observation_id"] for r in register(db)["transactions"]] == ids[:3]
+    assert register(db, counts_only=True)["observations"] == 3
+
+
 def test_issuer_bank_and_labels(cards):
     db = cards["db"]
     ids = issuer_rows(
@@ -216,7 +294,7 @@ def test_reciprocal_transfers_and_override(portfolio):
 
 
 def test_tax_id_is_local_and_masked(portfolio):
-    db, *_ = portfolio
+    db, owner, *_ = portfolio
     pid = create(db)
     payee = db.get(m.Payee, pid)
     number = "000001234"
@@ -228,7 +306,7 @@ def test_tax_id_is_local_and_masked(portfolio):
     with pytest.raises(ValueError):
         _open(payee, secret, pw + "x")
     with pytest.raises(ValueError):
-        _open(db.query(m.Payee).filter_by(entity_id=1).one(), secret, pw)
+        _open(db.query(m.Payee).filter_by(entity_id=owner).one(), secret, pw)
     detail = directory(db, payee_id=pid)
     assert detail["payees"][0]["tax_id_masked"] == "*****1234"
     assert number not in json.dumps(detail) and secret.sealed not in json.dumps(detail)

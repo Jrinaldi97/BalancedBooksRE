@@ -3,6 +3,8 @@
 # PostgreSQL in server mode, per-company SQLite files in desktop mode.
 # ============================================================================
 
+from json import JSONEncoder
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
@@ -31,6 +33,10 @@ elif (
     and make_url(DATABASE_URL).query.get("mode") != "memory"
 ):
     _engine_kwargs.update(pool_size=40, max_overflow=10)
+if _is_sqlite:
+    # Keep standard JSON escaping, numbers and insertion order. Reuse the
+    # encoder and omit only optional separator spaces on new SQLite writes.
+    _engine_kwargs["json_serializer"] = JSONEncoder(separators=(",", ":")).encode
 engine = create_engine(DATABASE_URL, **_engine_kwargs)
 
 

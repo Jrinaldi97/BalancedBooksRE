@@ -12,6 +12,7 @@ import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import bindparam, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
@@ -21,6 +22,14 @@ from app.models.users import VALID_ROLES  # noqa: F401 — re-exported for route
 # last_used_at is best-effort telemetry; throttle writes so a chatty agent
 # doesn't turn every GET into a DB write.
 _LAST_USED_RESOLUTION = timedelta(minutes=5)
+
+# Reuse only the statement shape. Every call binds its own digest and reads
+# active status and role from this connection, including after revocation.
+# The SQLite usage writer below already rechecks the principal by ID.
+_tokens = ApiToken.__table__.c
+_ACTIVE_SQLITE = select(
+    _tokens.id, _tokens.label, _tokens.role, _tokens.last_used_at
+).where(_tokens.token_hash == bindparam("lookup_digest"), _tokens.is_active)
 
 
 def generate_token() -> str:
@@ -77,11 +86,17 @@ def resolve(bearer: str) -> dict | None:
 
     db = SessionLocal()
     try:
-        row = (
-            db.query(ApiToken)
-            .filter(ApiToken.token_hash == hash_token(bearer), ApiToken.is_active)
-            .first()
-        )
+        bind = db.get_bind()
+        if bind.dialect.name == "sqlite":
+            row = db.execute(
+                _ACTIVE_SQLITE, {"lookup_digest": hash_token(bearer)}
+            ).one_or_none()
+        else:
+            row = (
+                db.query(ApiToken)
+                .filter(ApiToken.token_hash == hash_token(bearer), ApiToken.is_active)
+                .first()
+            )
         if row is None:
             return None
         principal = {"label": row.label, "role": row.role}
@@ -90,7 +105,6 @@ def resolve(bearer: str) -> dict | None:
         now = datetime.now(timezone.utc)
         if not _usage_due(row.last_used_at, now):
             return principal
-        bind = db.get_bind()
         if bind.dialect.name != "sqlite":
             row.last_used_at = now.replace(tzinfo=None)
             db.commit()

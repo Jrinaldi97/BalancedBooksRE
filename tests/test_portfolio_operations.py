@@ -241,7 +241,9 @@ def test_queue_rechecks_authorization_and_accepted_connection(
             )
         db.commit()
     if change == "schema":
-        monkeypatch.setattr(routes, "commands", lambda: {"different": {}})
+        monkeypatch.setitem(
+            ops.s.CONTRACTS, "added_command", ops.s.CONTRACTS["create_entity"]
+        )
     if change == "build":
         monkeypatch.setitem(runtime.BUILD_IDENTITY, "source_tree_sha256", "e" * 64)
     ops.run_operation(company[0], payload.key)

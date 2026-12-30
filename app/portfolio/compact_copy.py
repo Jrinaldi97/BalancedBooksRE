@@ -43,6 +43,7 @@ def _prepare(db):
     if db.execute("SELECT version_num FROM alembic_version").fetchall() not in (
         [("bb0010",)],
         [("bb0011",)],
+        [("bb0012",)],
     ):
         raise ValueError("Choose a supported BBRE company revision")
     if db.execute(

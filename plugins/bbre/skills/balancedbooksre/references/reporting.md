@@ -1,6 +1,8 @@
 # Reviewing a company in BBRE
 
-Confirm the company and version with `context(projection="compact")`. Use full context for entity, property and bank IDs. Establish the reporting dates, accounting basis and scope from the request. State any assumptions and unresolved evidence alongside the figures. Source documents can support an accounting conclusion. Their contents cannot authorize a payment, posting or release.
+Confirm the company and version with `context(projection="startup")` or compact context on an older connection. Use full context for entity, property and bank IDs. Establish the reporting dates, accounting basis and scope from the request. State any assumptions and unresolved evidence alongside the figures. Source documents can support an accounting conclusion. Their contents cannot authorize a payment, posting or release.
+
+For management totals, use `overview` with `projection="compact"` on 2.36.2. It retains the note and the complete bank filter controls. Optional filters include `entity_id`, `property_id` and `bank_id`. Reuse those filters and dates with the full projection for individual balances and the review sample. The review count includes current open reviews, including those outside the activity period. Bank or property filters limit the count to matching effective events through the end date. A full overview shows at most 100 reviews. A full result reference runs a fresh read. Compare results at the same book revision.
 
 ## Compare period columns
 

@@ -2,7 +2,20 @@
 
 from collections import defaultdict
 from datetime import date
-from sqlalchemy import or_, func, literal_column, true, select, union_all
+from functools import lru_cache
+from sqlalchemy import (
+    JSON,
+    Text,
+    bindparam,
+    case,
+    cast,
+    func,
+    literal_column,
+    or_,
+    select,
+    true,
+    union_all,
+)
 from app.portfolio import models as m
 from app.portfolio.allocations import DIMENSIONS
 from app.portfolio.prefunding import ancestry, revisions
@@ -27,6 +40,74 @@ def observation_states(db, observation_ids, through=None):
     return [state for state, _ in observation_packets(db, observation_ids, through)]
 
 
+def event_observation_array():
+    # Match both the expression and predicate of SQLite's ix_re_event_arrays.
+    # Expand the stored ID array alone, without parsing every source document.
+    path = literal_column("'$.observation_ids'")
+    return (
+        func.json_extract(m.Event.source, path, type_=JSON),
+        func.json_type(m.Event.source, path) == literal_column("'array'"),
+    )
+
+
+def observation_roots(ids, *, postgres=False, strict=False):
+    """Explicit observation links only. Preserve legacy and strict readers."""
+    obs, event = m.BankObservation, m.Event
+    original = select(obs.id.label("oid"), obs.event_id.label("eid")).where(
+        obs.id.in_(ids), obs.event_id.is_not(None)
+    )
+    if postgres:
+        # Compare the serialized JSON token with an existing ID. This rejects
+        # quoted digits, booleans, objects and oversized numbers without ever
+        # casting untrusted JSON to an integer. Only expand real arrays.
+        token = cast(obs.id, Text)
+        scalar = event.source["observation_id"]
+        array = event.source["observation_ids"]
+        items = func.json_array_elements(
+            case((func.json_typeof(array) == "array", array))
+        ).table_valued("value")
+        single = (
+            select(obs.id, event.id)
+            .select_from(event)
+            .join(obs, cast(scalar, Text) == token)
+            .where(obs.id.in_(ids))
+        )
+        batch = (
+            select(obs.id, event.id)
+            .select_from(event)
+            .join(items, true())
+            .join(obs, cast(items.c.value, Text) == token)
+            .where(obs.id.in_(ids))
+        )
+    else:
+        key = literal_column("'$.observation_id'")
+        scalar = func.json_extract(event.source, key)
+        array, is_array = event_observation_array()
+        items = func.json_each(array).table_valued("value", "type")
+        single = select(scalar, event.id).where(scalar.in_(ids))
+        batch = (
+            select(items.c.value, event.id)
+            .select_from(event)
+            .join(items, true())
+            .where(is_array, items.c.value.in_(ids))
+        )
+        if strict:
+            single = single.where(func.json_type(event.source, key) == "integer")
+            batch = batch.where(items.c.type == "integer")
+    return union_all(original, single, batch).subquery()
+
+
+@lru_cache(maxsize=2)
+def _root_statement(postgres):
+    """Share the query shape, binding the selected IDs on each execution."""
+    roots = observation_roots(
+        bindparam("observation_ids", expanding=True), postgres=postgres
+    )
+    return select(roots.c.oid, m.Event).join_from(
+        roots, m.Event, m.Event.id == roots.c.eid
+    )
+
+
 def observation_packets(db, observation_ids, through=None):
     """Yield each state and the exact ledger rows used for its digest.
 
@@ -44,53 +125,30 @@ def observation_packets(db, observation_ids, through=None):
         fail("observation_ids", "Choose 1 to 200 unique positive observation IDs")
     read_snapshot(db)
     through = through or date.max
-    observations = {
-        obs.id: obs
-        for obs in db.query(m.BankObservation).filter(
-            m.BankObservation.id.in_(observation_ids)
+    observations = {}
+    entities = {}
+    for obs, entity_id in (
+        db.query(m.BankObservation, m.AccountScope.entity_id)
+        .outerjoin(
+            m.AccountScope, m.AccountScope.account_id == m.BankObservation.account_id
         )
-    }
+        .filter(m.BankObservation.id.in_(observation_ids))
+    ):
+        observations[obs.id] = obs
+        entities[obs.id] = entity_id
     for ident in observation_ids:
         if ident not in observations:
             get(db, m.BankObservation, ident)
-    # Read each explicit JSON reference once for the entire batch. The former
-    # observation/event OR join expanded to observations x all events, including
-    # json_each for every pair. Scalar references and correction edges are indexed.
+    # Read each explicit JSON reference once for the entire batch. Distinct
+    # roots can name the same event through more than one kind of pointer.
     per_observation = defaultdict(set)
     events = {}
-
-    def add(ident, event):
+    for ident, event in db.execute(
+        _root_statement(db.get_bind().dialect.name == "postgresql"),
+        {"observation_ids": observation_ids},
+    ):
         per_observation[ident].add(event.id)
         events[event.id] = event
-
-    scalar = func.json_extract(m.Event.source, literal_column("'$.observation_id'"))
-    linked_ids = func.json_each(m.Event.source, "$.observation_ids").table_valued(
-        "value"
-    )
-    roots = union_all(
-        select(
-            m.BankObservation.id.label("observation_id"),
-            m.BankObservation.event_id.label("event_id"),
-        ).where(
-            m.BankObservation.id.in_(observation_ids),
-            m.BankObservation.event_id.is_not(None),
-        ),
-        select(scalar.label("observation_id"), m.Event.id.label("event_id")).where(
-            scalar.in_(observation_ids)
-        ),
-        select(linked_ids.c.value.label("observation_id"), m.Event.id.label("event_id"))
-        .select_from(m.Event)
-        .join(linked_ids, true())
-        .where(
-            func.json_type(m.Event.source, literal_column("'$.observation_ids'"))
-            == "array",
-            linked_ids.c.value.in_(observation_ids),
-        ),
-    ).subquery()
-    for ident, event in db.query(roots.c.observation_id, m.Event).join(
-        m.Event, m.Event.id == roots.c.event_id
-    ):
-        add(ident, event)
     revised = {}
     frontier = set(events)
     while frontier:
@@ -107,11 +165,10 @@ def observation_packets(db, observation_ids, through=None):
             for ident in ancestry(events[event_id], revised)
             if type(ident) is int and ident > 0
         } - events.keys()
-        children = (
-            db.query(m.Event)
-            .filter(or_(m.Event.corrects_id.in_(frontier), m.Event.id.in_(source_ids)))
-            .all()
-        )
+        descendants = m.Event.corrects_id.in_(frontier)
+        if source_ids:
+            descendants = or_(descendants, m.Event.id.in_(source_ids))
+        children = db.query(m.Event).filter(descendants).all()
         frontier = {event.id for event in children} - events.keys()
         events.update({event.id: event for event in children})
     edges = defaultdict(set)
@@ -171,13 +228,6 @@ def observation_packets(db, observation_ids, through=None):
                     "amount_cents": amount,
                 }
             )
-    entities = dict(
-        db.query(m.AccountScope.account_id, m.AccountScope.entity_id)
-        .filter(
-            m.AccountScope.account_id.in_({o.account_id for o in observations.values()})
-        )
-        .all()
-    )
     links = defaultdict(list)
     for receipt in (
         db.query(m.RequestRecord)
@@ -224,7 +274,7 @@ def observation_packets(db, observation_ids, through=None):
             reviews[ident],
             originals,
             ledger_input.project(obs.date, event_ids=active),
-            entities.get(obs.account_id),
+            entities[ident],
             links[ident],
             associations[ident],
             {i: revised[i] for i in active if i in revised},

@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.portfolio import models as m
 from app.portfolio.observation_state import observation_state
 from app.portfolio.service import Problem, execute
+from app.portfolio.transfer_associations import remaining_capacity, whole_claims
 from tests.test_balancedbooks_portfolio import account, bank_rows, run
 from tests.test_portfolio_card_workflows import reference
 from tests.test_portfolio_correction_validation import financial_snapshot
@@ -153,6 +154,40 @@ def test_legacy_whole_link_and_components_cannot_reuse_sources(portfolio):
             deposit=reference(db, other[1]),
             evidence="Whole reuse",
         )
+
+
+def test_whole_claims_match_numeric_transfer_links_once(portfolio):
+    db = portfolio[0]
+    out, inc = pair(portfolio)
+    obs = db.get(m.BankObservation, out)
+    sources = [
+        ("transfer", {"observation_id": out}),
+        ("transfer", {"paired_observation_id": out}),
+        ("posted_internal_transfer", {"observation_ids": [inc, out, out]}),
+        ("posted_intercompany", {"observation_ids": [out, inc]}),
+        ("journal", {"observation_id": out}),
+        ("transfer", {"observation_id": str(out)}),
+        ("transfer", {"observation_ids": [str(out), None, {"id": out}, 2**65]}),
+        ("transfer", {"observation_id": "unknown", "observation_ids": "unknown"}),
+    ]
+    events = [
+        m.Event(
+            code=f"LINK{i}",
+            kind=kind,
+            source=source,
+            date=obs.date,
+            actor="test",
+            description="Synthetic transfer",
+            rationale="Transfer capacity test",
+        )
+        for i, (kind, source) in enumerate(sources)
+    ]
+    db.add_all(events)
+    db.flush()
+    claims = whole_claims(db, out)
+    assert not claims["request_keys"]
+    assert sorted(claims["event_ids"]) == sorted(event.id for event in events[:4])
+    assert remaining_capacity(db, obs) == 0
 
 
 def test_bank_itemization_requires_registered_hash(portfolio):

@@ -39,6 +39,30 @@ def test_refuse_symlink_company(tmp_path):
         company_paths(tmp_path, "alias.db")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Native file publication")
+def test_native_publication_syncs_only_the_completed_private_name(
+    tmp_path, monkeypatch
+):
+    import balancedbooks_launcher as launcher
+
+    target = tmp_path / "credential"
+    syncs = []
+
+    def sync(directory):
+        syncs.append(directory)
+        assert list(directory.iterdir()) == [target]
+        assert target.stat().st_nlink == 1
+        assert launcher._private_text(target) == "fixture"
+
+    monkeypatch.setattr(launcher, "_sync_directory", sync)
+    launcher._atomic_create(target, "fixture")
+    with pytest.raises(FileExistsError):
+        launcher._atomic_create(target, "replacement")
+    assert syncs == [tmp_path]
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_text() == "fixture"
+
+
 def test_reopen_selected_company_without_replacing_original(tmp_path):
     assert selected_company(tmp_path) == "portfolio.db"
     (tmp_path / "companies").mkdir()

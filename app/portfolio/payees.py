@@ -4,9 +4,10 @@ A left join gives every existing and future observation a slot without creating
 a placeholder person or copying the entire bank register on every upgrade.
 """
 
+from functools import lru_cache
 import re
-from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy import and_, bindparam, case, func, or_, select
+from sqlalchemy.orm import Query, aliased
 from app.portfolio import models as m
 
 Payee = m.Payee
@@ -153,7 +154,24 @@ def update_payee(db, data, actor):
     )
 
 
-def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=True):
+def eligible_source_statuses():
+    # Most legacy rows omit at least one provider status. Keep absent and
+    # JSON-null values eligible without normalizing an empty string per field.
+    checks = []
+    for key in ("activity_status", "status", "transaction_status"):
+        value = Observation.source[key].as_string()
+        checks.append(
+            or_(
+                value.is_(None),
+                func.lower(func.trim(value, _SPACE)).notin_(["pending", "declined"]),
+            )
+        )
+    return and_(*checks)
+
+
+@lru_cache(maxsize=2)
+def _observation_template(profiles):
+    """Only the join structure is shared. No book, session, IDs or results."""
     # A paired transfer is evidence of the opposite account holder only when
     # both current events explicitly and reciprocally identify both bank legs.
     peer = aliased(Observation)
@@ -189,25 +207,26 @@ def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=T
         (Assignment.id.is_not(None), "confirmed"),
         else_="linked_transfer",
     )
+    columns = (
+        Observation.id.label("observation_id"),
+        Observation.account_id,
+        Observation.date,
+        Observation.amount_cents,
+        Observation.description,
+        Observation.reference,
+        Observation.payment_rail,
+        Observation.status.label("observation_status"),
+        Observation.fingerprint,
+        Observation.event_id,
+        Scope.entity_id,
+        Scope.role,
+        Assignment.revision.label("assignment_revision"),
+        Payee.id.label("payee_id"),
+        status.label("status"),
+        peer.id.label("paired_id"),
+    )
     q = (
-        db.query(
-            Observation.id.label("observation_id"),
-            Observation.account_id,
-            Observation.date,
-            Observation.amount_cents,
-            Observation.description,
-            Observation.reference,
-            Observation.payment_rail,
-            Observation.status.label("observation_status"),
-            Observation.fingerprint,
-            Observation.event_id,
-            Scope.entity_id,
-            Scope.role,
-            Assignment.revision.label("assignment_revision"),
-            Payee.id.label("payee_id"),
-            status.label("status"),
-            peer.id.label("paired_id"),
-        )
+        Query(columns)
         .select_from(Observation)
         .join(Scope, Scope.account_id == Observation.account_id)
         .outerjoin(
@@ -248,14 +267,7 @@ def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=T
             Scope.role.in_(["bank", "credit_card"]),
             Observation.status.in_(["imported", "posted"]),
             Observation.amount_cents != 0,
-            *(
-                func.lower(
-                    func.trim(
-                        func.coalesce(Observation.source[key].as_string(), ""), _SPACE
-                    )
-                ).notin_(["pending", "declined"])
-                for key in ("activity_status", "status", "transaction_status")
-            ),
+            eligible_source_statuses(),
         )
     )
     if profiles:
@@ -270,6 +282,12 @@ def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=T
             Profile.legal_name,
             Profile.revision.label("profile_revision"),
         )
+    return q, status
+
+
+def _observation_query(db, *, match_status=None, match_payee_id=None, profiles=True):
+    template, status = _observation_template(profiles)
+    q = template.with_session(db)
     # Only a maintained account holder can be inferred from reciprocal bank
     # legs. For external payees and confirmed-only queries, use the assignment
     # indexes to narrow the observation set before inspecting source JSON.
@@ -341,13 +359,21 @@ def _slot(row):
     return result
 
 
+@lru_cache(maxsize=1)
+def _slot_statement():
+    # Bound ID lists expand independently on every execution, including the
+    # verification read after a payee assignment in the same transaction.
+    template, _ = _observation_template(True)
+    return template.filter(
+        Observation.id.in_(bindparam("observation_ids", expanding=True))
+    ).statement
+
+
 def slots(db, ids):
     if not ids:
         return {}
-    q, _ = _observation_query(db)
-    return {
-        r.observation_id: _slot(r._mapping) for r in q.filter(Observation.id.in_(ids))
-    }
+    rows = db.execute(_slot_statement(), {"observation_ids": ids})
+    return {r.observation_id: _slot(r._mapping) for r in rows}
 
 
 def assign_payee(db, data, actor):

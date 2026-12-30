@@ -1,13 +1,12 @@
 """Ephemeral immutable ledger inputs shared by exact dated projections."""
 
 from collections import defaultdict
-from copy import deepcopy
 from functools import cached_property
 from sqlalchemy import and_, or_, select
 from app.models.accounts import Account, AccountType
 from app.models.transactions import Transaction, TransactionLine
 from app.portfolio import models as m
-from app.portfolio.service import cents, get
+from app.portfolio.service import cents
 
 
 def _latest(history, through):
@@ -31,6 +30,7 @@ class _LedgerRead:
         candidate_property_id=None,
         adjustments=True,
         property_start=None,
+        overview=None,
     ):
         query = (
             db.query(
@@ -68,6 +68,19 @@ class _LedgerRead:
             query = query.filter(m.JournalScope.entity_id.in_(entity_ids))
         if account_id:
             query = query.filter(Account.id == account_id)
+        if overview and candidate_property_id is None and not account_id:
+            # A property filter needs every effective event to scope reviews,
+            # including events with no bank or intercompany line.
+            roles = (
+                ("bank",) if overview == "compact" else ("bank", "due_from", "due_to")
+            )
+            query = query.filter(
+                TransactionLine.account_id.in_(
+                    select(m.AccountScope.account_id).where(
+                        m.AccountScope.role.in_(roles)
+                    )
+                )
+            )
         if candidate_property_id is not None:
             # Never filter by the original dimension alone. An allocation can
             # move a line into or out of the property, even multiple times.
@@ -138,8 +151,8 @@ class _LedgerRead:
             )
 
         self.classifications = defaultdict(list)
-        # Property totals do not use the cash-flow section of a bank entry.
-        if property_start is None:
+        # Neither summary consumes the cash-flow section of a bank entry.
+        if property_start is None and not overview:
             for line_id, day, event_id, cash_flow in (
                 db.query(
                     m.CashClassification.line_id,
@@ -175,66 +188,84 @@ class _LedgerRead:
                 # the ORM identity map. Retain it without a second full copy.
                 (row.date, row.event_id, row.components)
             )
-        self.rows = self._raw_rows(query)
-        self.adjustments = []
-        if adjustments:
-            query = db.query(m.BasisAdjustment).filter(
-                m.BasisAdjustment.date <= through
-            )
-            if event_ids is not None:
-                query = query.filter(m.BasisAdjustment.event_id.in_(event_ids))
-            if entity_ids:
-                query = query.filter(m.BasisAdjustment.entity_id.in_(entity_ids))
-            selected = list(query)
-            account_ids = {
-                ln["account_id"]
-                for adjustment in selected
-                for ln in adjustment.lines
-                if not account_id or ln["account_id"] == account_id
-            }
-            accounts = (
-                {
-                    a.id: (a.name, a.account_type.value, scope.role)
-                    for a, scope in db.query(Account, m.AccountScope)
-                    .join(m.AccountScope, m.AccountScope.account_id == Account.id)
-                    .filter(Account.id.in_(account_ids))
-                }
-                if account_ids
-                else {}
-            )
-            for adjustment in selected:
-                for ln in adjustment.lines:
-                    if account_id and ln["account_id"] != account_id:
-                        continue
-                    if ln["account_id"] not in accounts:
-                        # Preserve the existing explicit missing-account behavior.
-                        get(db, Account, ln["account_id"])
-                        get(db, m.AccountScope, ln["account_id"])
-                    name, kind, role = accounts[ln["account_id"]]
-                    self.adjustments.append(
-                        {
-                            **deepcopy(ln),
-                            "line_id": None,
-                            "event_id": adjustment.event_id,
-                            "entity_id": adjustment.entity_id,
-                            "date": adjustment.date.isoformat(),
-                            "name": name,
-                            "type": kind,
-                            "role": role,
-                            "opening": False,
-                            "virtual": True,
-                            "reason": adjustment.reason,
-                        }
-                    )
+        self.rows = self._raw_rows(
+            query, totals_only=property_start is not None or overview == "compact"
+        )
+        self.adjustments = (
+            self._basis_rows(db, through, event_ids, entity_ids, account_id)
+            if adjustments
+            else []
+        )
 
     @staticmethod
-    def _raw_rows(query):
+    def _basis_rows(db, through, event_ids, entity_ids, account_id):
+        from app.portfolio.reports import _group_accounts
+
+        adjustment = m.BasisAdjustment
+        query = db.query(
+            adjustment.event_id,
+            adjustment.entity_id,
+            adjustment.date,
+            adjustment.reason,
+            adjustment.lines,
+        ).filter(adjustment.date <= through)
+        if event_ids is not None:
+            query = query.filter(adjustment.event_id.in_(event_ids))
+        if entity_ids:
+            query = query.filter(adjustment.entity_id.in_(entity_ids))
+        # An account drill-down can match just a few lines in a long history.
+        # Scalar JSON values are fresh and independent of the identity map.
+        # Retain only matching lines, without ORM objects or duplicate copies.
+        selected = []
+        account_ids = set()
+        for event, entity, day, reason, lines in query.yield_per(256):
+            for line in lines:
+                if not account_id or line["account_id"] == account_id:
+                    account_ids.add(line["account_id"])
+                    selected.append((event, entity, day, reason, line))
+        if not selected:
+            return []
+        accounts = _group_accounts(db, account_ids)
+        result = []
+        for event, entity, day, reason, line in selected:
+            account = accounts[line["account_id"]]
+            result.append(
+                {
+                    **line,
+                    "line_id": None,
+                    "event_id": event,
+                    "entity_id": entity,
+                    "date": day.isoformat(),
+                    "name": account.name,
+                    "type": account.account_type.value,
+                    "role": account.role,
+                    "opening": False,
+                    "virtual": True,
+                    "reason": reason,
+                }
+            )
+        return result
+
+    @staticmethod
+    def _raw_rows(query, *, totals_only):
         # The same account labels and day recur on many journal lines. Share
         # immutable values within this read only, never across companies.
         last_day = iso_day = None
         accounts = {}
-        # Unpack the fixed projection once per row. SQLAlchemy named
-        # access for every dimension dominates large statement scans.
+        # Property summaries sort after grouping. A compact overview only
+        # adds integer cents. Revision order stays explicit in both cases.
+        if not totals_only:
+            query = query.order_by(Transaction.date, Transaction.id, TransactionLine.id)
+        # The projection contains typed scalars, not mapped instances. Use
+        # the session's same transaction and skip a second ORM row wrapper.
+        session = query.session
+        if session.autoflush:
+            # Other session factories may rely on ORM autoflush.
+            rows = query.yield_per(256)
+        else:
+            rows = session.connection().execute(
+                query.statement, execution_options={"yield_per": 256}
+            )
         for (
             line_id,
             debit,
@@ -253,11 +284,7 @@ class _LedgerRead:
             posted_account_id,
             name,
             account_type,
-        ) in query.order_by(
-            Transaction.date, Transaction.id, TransactionLine.id
-        ).yield_per(
-            256
-        ):
+        ) in rows:
             if date != last_day:
                 last_day, iso_day = date, date.isoformat()
             labels = accounts.get(posted_account_id)
@@ -274,8 +301,8 @@ class _LedgerRead:
                 "type": labels[1],
                 "role": labels[2],
                 "cash_flow": cash_flow,
-                "debit_cents": cents(debit),
-                "credit_cents": cents(credit),
+                "debit_cents": cents(debit) if debit else 0,
+                "credit_cents": cents(credit) if credit else 0,
                 "unit_id": unit_id,
                 "property_id": property_id,
                 "fund_id": fund_id,
@@ -363,8 +390,13 @@ def iter_ledger(
     basis="accrual",
     event_ids=None,
     property_start=None,
+    overview=None,
 ):
-    """Yield one cutoff in journal order. Consume inside the caller's snapshot."""
+    """Yield one cutoff within the caller's snapshot.
+
+    Keep journal order except for property totals and compact overviews.
+    Summaries need allocations but no cash-flow classification revisions.
+    """
     reader = _LedgerRead(
         db,
         through,
@@ -373,6 +405,7 @@ def iter_ledger(
         account_id=account_id,
         event_ids=event_ids,
         property_start=property_start,
+        overview=overview,
         adjustments=basis == "modified_cash_bank_posting",
     )
     return reader._project(

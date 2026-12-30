@@ -2,9 +2,10 @@
 
 import json
 from datetime import date
-from sqlalchemy import literal_column, select, func, true, union_all
+from sqlalchemy import select
 from app.portfolio import models as m
 from app.portfolio.ledger_snapshot import LedgerSnapshot
+from app.portfolio.observation_state import observation_roots
 from app.models.transactions import TransactionLine
 
 
@@ -31,22 +32,10 @@ def restoration_receipt(db, assessment, selected, component=None, *, packet=None
         )
     # Keep indexed single-source and batch references separate. Mixing them
     # under an OR otherwise expands JSON for every event in the company.
-    scalar = func.json_extract(m.Event.source, literal_column("'$.observation_id'"))
-    linked_ids = func.json_each(m.Event.source, "$.observation_ids").table_valued(
-        "value"
+    references = observation_roots(
+        [obs.id], postgres=db.get_bind().dialect.name == "postgresql"
     )
-    root_ids = union_all(
-        select(m.Event.id).where(m.Event.id == obs.event_id),
-        select(m.Event.id).where(scalar == obs.id),
-        select(m.Event.id)
-        .join_from(m.Event, linked_ids, true())
-        .where(
-            func.json_type(m.Event.source, literal_column("'$.observation_ids'"))
-            == "array",
-            linked_ids.c.value == obs.id,
-        ),
-    )
-    roots = db.query(m.Event).filter(m.Event.id.in_(root_ids))
+    roots = db.query(m.Event).filter(m.Event.id.in_(select(references.c.eid)))
     events = {e.id: e for e in roots}
     frontier = set(events)
     while frontier:

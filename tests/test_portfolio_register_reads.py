@@ -166,6 +166,153 @@ def test_page_keeps_full_scope_counts_and_all_open_flags(db_session):
     assert top["selected_flags"] != top["all_open_flags"]
 
 
+@pytest.mark.parametrize("status", ["resolved", None])
+def test_history_counts_match_pages_for_overlapping_filters(db_session, status):
+    db = db_session
+    owner, bank, ids = synthetic_observations(db, 3)
+    peer = entity(db, "PEER")
+    flags = []
+    for oid, code, holder in [
+        (ids[2], "B", owner),
+        (ids[1], "A", owner),
+        (ids[0], "B", owner),
+        (ids[0], "A", owner),
+        (ids[1], "A", owner),
+        (ids[1], "B", peer),
+        (None, "B", owner),
+        (None, "A", owner),
+        (None, "A", owner),
+    ]:
+        flags.append(
+            m.ReviewItem(
+                code=code,
+                entity_id=holder,
+                observation_id=oid,
+                detail="Synthetic history",
+                status="resolved",
+            )
+        )
+    db.add_all(flags)
+    db.flush()
+    args = (db, ["A", "B"], status)
+    counts = register_page(*args, 0, 1, None, [owner], counts_only=True)
+    assert counts["flags"] == 8 and counts["by_type"] == {"A": 5, "B": 3}
+    assert counts["distinct_transactions"] == 3
+    assert counts["flags_without_observation"] == 3
+    assert counts["multiple_selected_types"] == 1
+    assert counts["multiple_selected_flags"] == 2
+    cursor = 0
+    for index, oid in enumerate(ids):
+        page = register_page(*args, cursor, 1, counts["book_digest"], [owner], [bank])
+        assert page["flags"] == 5 and page["flags_without_observation"] == 0
+        assert page["multiple_selected_types"] == 1
+        assert page["multiple_selected_flags"] == 2
+        (row,) = page["transactions"]
+        assert row["observation"]["id"] == oid
+        assert row["selected_flags"] == [
+            {"review_id": flag.id, "code": flag.code}
+            for flag in flags
+            if flag.observation_id == oid and flag.entity_id == owner
+        ]
+        assert {f["code"] for f in row["all_open_flags"]} == {
+            "suspense",
+            "unallocated_property",
+        }
+        cursor = page["next_after_id"]
+        assert cursor == (oid if index < 2 else None)
+    empty = register_page(*args, 0, 1, None, [owner], [])
+    assert not empty["transactions"] and empty["flags"] == 0
+    assert empty["flags_without_observation"] == empty["multiple_selected_flags"] == 0
+
+
+def test_indexed_source_walk_ignores_malformed_and_unrelated_references(db_session):
+    from sqlalchemy import select
+    from app.portfolio.check_register import _family
+
+    db = db_session
+    _, _, ids = synthetic_observations(db, 2)
+    originals = [db.get(m.BankObservation, oid).event_id for oid in ids]
+    sources = [
+        {"observation_id": ids[0], "observation_ids": ids},
+        {"observation_ids": [ids[1], ids[1]]},
+        {"observation_ids": "not a JSON array"},
+        {"observation_ids": {"item": ids[0]}},
+        {"observation_ids": [str(ids[1]), {"value": ids[0]}, None]},
+        {"observation_id": "not an ID"},
+        {"observation_id": 10**40},
+    ]
+    events = [
+        m.Event(
+            kind="journal",
+            code=f"R{i}",
+            actor="test",
+            rationale="Synthetic legacy source",
+            description="Test",
+            date=date(2026, 1, 2),
+            source=source,
+        )
+        for i, source in enumerate(sources)
+    ]
+    db.add_all(events)
+    db.flush()
+    expected = [
+        [originals[0], events[0].id],
+        [originals[1], events[0].id, events[1].id],
+    ]
+    for selected in [ids, ids[1:], ids[::-1]]:
+        assert [row["event_ids"] for row in observation_states(db, selected)] == [
+            expected[ids.index(oid)] for oid in selected
+        ]
+        family = _family(selected, postgres=db.get_bind().dialect.name == "postgresql")
+        assert sorted(db.execute(select(family.c.oid, family.c.eid))) == sorted(
+            (oid, eid) for oid in selected for eid in expected[ids.index(oid)]
+        )
+
+
+def test_history_counts_and_page_hold_one_snapshot_during_write(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.database import Base
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'register.db'}")
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        Base.metadata.create_all(engine)
+
+        def resolved(oid):
+            return m.ReviewItem(
+                code="test", observation_id=oid, detail="History", status="resolved"
+            )
+
+        with Session(engine) as db:
+            _, _, ids = synthetic_observations(db, 2)
+            db.add(resolved(ids[1]))
+            db.commit()
+        writes = []
+
+        @event.listens_for(engine, "after_cursor_execute")
+        def insert_after_first_count(_conn, _cursor, sql, *_args):
+            if not writes and "FROM re_review_items" in sql:
+                writes.append(True)
+                with Session(engine) as writer:
+                    writer.add(resolved(ids[0]))
+                    writer.commit()
+
+        with Session(engine) as db:
+            old = register_page(db, None, "resolved", 0, 1, None)
+            assert writes and old["flags"] == old["distinct_transactions"] == 1
+            assert old["transactions"][0]["observation"]["id"] == ids[1]
+            assert old["next_after_id"] is None
+        with Session(engine) as db:
+            new = register_page(db, None, "resolved", 0, 1, None)
+            assert new["flags"] == new["distinct_transactions"] == 2
+            assert new["transactions"][0]["observation"]["id"] == ids[0]
+            assert new["next_after_id"] == ids[0]
+    finally:
+        engine.dispose()
+
+
 def test_family_history_is_scoped_redacted_paged_and_batched(db_session):
     db = db_session
     owner, _, (oid, other) = synthetic_observations(db)

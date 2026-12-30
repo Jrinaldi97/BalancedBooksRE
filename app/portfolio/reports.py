@@ -3,7 +3,7 @@
 from collections import defaultdict
 import json
 
-from sqlalchemy import func, select
+from sqlalchemy import ARRAY, BigInteger, cast, func, select
 
 from app.models.accounts import Account
 from app.models.transactions import Transaction, TransactionLine
@@ -47,19 +47,24 @@ def ledger(
     )
 
 
+def _bound_ids(db, ids):
+    """Bind large ID sets as one array, preserving the indexed side of IN."""
+    if len(ids) > 500:
+        dialect = db.get_bind().dialect.name
+        if dialect == "sqlite":
+            values = func.json_each(json.dumps(list(ids))).table_valued("value")
+            return select(values.c.value)
+        if dialect == "postgresql":
+            return select(func.unnest(cast(list(ids), ARRAY(BigInteger))))
+    return ids
+
+
 def _id_batches(db, ids):
     """Bound bind parameters and round trips when tracing a whole portfolio."""
-    if len(ids) > 500 and db.get_bind().dialect.name == "sqlite":
-        # A single bound array avoids thousands of individual SQL variables.
-        # Keep the subquery on the right so SQLite can use each target index.
-        for start in range(0, len(ids), 8192):
-            values = func.json_each(json.dumps(ids[start : start + 8192])).table_valued(
-                "value"
-            )
-            yield select(values.c.value)
-    else:
-        for start in range(0, len(ids), 500):
-            yield ids[start : start + 500]
+    dialect = db.get_bind().dialect.name
+    size = 8192 if dialect in ("sqlite", "postgresql") else 500
+    for start in range(0, len(ids), size):
+        yield _bound_ids(db, ids[start : start + size])
 
 
 def _lookup(db, model, ids, *columns):
@@ -78,7 +83,7 @@ def _lookup(db, model, ids, *columns):
 
 
 def _group_accounts(db, ids):
-    """Resolve group workpaper accounts and holders without per-line ORM reads."""
+    """Resolve group and basis adjustment accounts with their registered scopes."""
     scope = m.AccountScope
     result = {}
     for batch in _id_batches(db, sorted(ids)):
@@ -482,9 +487,25 @@ def statements(
     noncash = []
     mixed_financing = []
     source_events = set()
+    asset_events, debt_events, visible_cash = set(), set(), set()
+    partial_scope = bool(property_id or entity_ids or report_group)
     start_iso = start.isoformat()
     # A segment transfer is internal only when its reciprocal bank leg is
     # also in that segment as of this cutoff. Fetch no evidence or rationale.
+    transfer_fields = []
+    if len(selected) > 1:
+        transfer_fields = [
+            m.Event.kind,
+            m.Event.source["counterparty_entity_id"].label("counterparty"),
+        ]
+        if property_id:
+            transfer_fields.extend(
+                [
+                    m.Event.source["observation_id"].label("observation"),
+                    m.Event.source["paired_observation_id"].label("paired"),
+                ]
+            )
+    # A single entity still checks the existence of every referenced event.
     classifications = _lookup(
         db,
         m.Event,
@@ -495,10 +516,7 @@ def statements(
             and (property_id or not before_period(r, start_iso))
             and r["event_id"] > 0
         ),
-        m.Event.kind,
-        m.Event.source["counterparty_entity_id"].label("counterparty"),
-        m.Event.source["observation_id"].label("observation"),
-        m.Event.source["paired_observation_id"].label("paired"),
+        *transfer_fields,
     )
     transfers = (
         {
@@ -506,7 +524,7 @@ def statements(
             for ev in classifications.values()
             if ev.kind == "transfer" and ev.observation and ev.paired
         }
-        if property_id
+        if property_id and transfer_fields
         else {}
     )
     for row in rows:
@@ -533,16 +551,23 @@ def statements(
                 issues.append(
                     "Opening positions begin inside the reporting period; earlier history is incomplete"
                 )
+            elif not row["virtual"]:
+                if row["role"] in ("fixed_asset", "project"):
+                    asset_events.add(row["event_id"])
+                elif row["role"] == "debt":
+                    debt_events.add(row["event_id"])
+                elif partial_scope and row["role"] in ("bank", "cash_equivalent"):
+                    visible_cash.add(row["event_id"])
             if row["role"] in ("bank", "cash_equivalent"):
                 group = row.get("cash_flow")
                 event = classifications.get(
                     row.get("classification_event_id", row["event_id"])
                 )
                 if (
-                    event is not None
+                    len(selected) > 1
+                    and event is not None
                     and event.kind == "transfer"
                     and event.counterparty in members
-                    and len(selected) > 1
                 ):
                     if not property_id or (
                         event.observation
@@ -629,30 +654,12 @@ def statements(
         )
     # Explicitly disclose noncash events instead of treating movements in debt
     # or fixed assets as proof of investing or financing cash flows.
-    events = defaultdict(list)
-    for row in rows:
-        if start_iso <= row["date"] and not row["opening"] and not row["virtual"]:
-            events[row["event_id"]].append(row)
-    candidates = {
-        i
-        for i, lines in events.items()
-        if any(line["role"] in ("fixed_asset", "project", "debt") for line in lines)
-    }
+    candidates = asset_events | debt_events
     cash_linked = _settlement_accounts(db, candidates, end)
-    mixed = {
-        key
-        for key in cash_linked
-        if any(r["role"] == "debt" for r in events[key])
-        and any(r["role"] in ("fixed_asset", "project") for r in events[key])
-    }
-    if property_id or entity_ids or report_group:
+    mixed = asset_events & debt_events & cash_linked.keys()
+    if partial_scope:
         # The debt may be general company activity even when both the purchase
         # and down payment are assigned to a property, or vice versa.
-        visible_cash = {
-            key
-            for key, lines in events.items()
-            if any(r["role"] in ("bank", "cash_equivalent") for r in lines)
-        }
         outside = _mixed_source_events(
             db, (visible_cash | cash_linked.keys()) - mixed, end
         )
@@ -663,13 +670,22 @@ def statements(
                 "Some mixed financing entries have linked cash, asset or debt lines outside this scope. "
                 "Review the complete events before interpreting the selected lines."
             )
+    # Collect complete in-scope lines only for disclosures, keeping their
+    # journal order even when the first line is not itself debt or an asset.
+    noncash_ids = candidates - cash_linked.keys()
+    disclosed = noncash_ids | mixed
+    events = defaultdict(list)
+    if disclosed:
+        for row in rows:
+            if (
+                row["event_id"] in disclosed
+                and start_iso <= row["date"]
+                and not row["opening"]
+                and not row["virtual"]
+            ):
+                events[row["event_id"]].append(row)
     for ident, lines in events.items():
-        if ident in candidates and ident not in cash_linked:
-            target = noncash
-        elif ident in mixed:
-            target = mixed_financing
-        else:
-            continue
+        target = noncash if ident in noncash_ids else mixed_financing
         # Only the lines returned to callers need a private copy of the
         # comparison's internal view, including overlapping report periods.
         if _comparison is not None:
@@ -923,7 +939,15 @@ def _bank_allocations(db, allocations, bank_id, end):
     )
 
 
-def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
+def overview(
+    db, start, end, entity_id=None, property_id=None, bank_id=None, *, projection="full"
+):
+    from urllib.parse import urlencode
+
+    from app.portfolio.ledger_snapshot import iter_ledger
+
+    if projection not in ("full", "compact"):
+        fail("invalid_projection", "Choose a full or compact overview")
     read_snapshot(db)
     if start > end:
         fail("date_range", "Report end precedes start")
@@ -937,20 +961,32 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
             entity_id is not None and entity_id != bank.entity_id
         ):
             fail("report_scope", "Choose a bank account in the selected scope")
+    compact = projection == "compact"
     ids = [entity_id] if entity_id is not None else None
-    rows = ledger(db, end, ids, property_id, bank_id)
+    rows = iter_ledger(
+        db,
+        end,
+        entity_ids=ids,
+        property_id=property_id,
+        account_id=bank_id,
+        overview=projection,
+    )
+    event_ids = set() if property_id or bank_id else None
     balances = defaultdict(int)
     meta = {}
     funds = defaultdict(int)
     intercompany = defaultdict(int)
     for row in rows:
+        if event_ids is not None:
+            event_ids.add(row["event_id"])
         value = row["debit_cents"] - row["credit_cents"]
-        meta[row["account_id"]] = row
         if row["role"] == "bank":
             balances[row["account_id"]] += value
-            if row["fund_id"]:
-                funds[row["fund_id"]] += value
-        if row["role"] in ("due_from", "due_to"):
+            if not compact:
+                meta[row["account_id"]] = row
+                if row["fund_id"]:
+                    funds[row["fund_id"]] += value
+        elif not compact and row["role"] in ("due_from", "due_to"):
             intercompany[
                 (row["entity_id"], row["counterparty_id"], row["item"], row["role"])
             ] += value
@@ -965,13 +1001,13 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
         m.ManagementAllocation.account_id,
         m.ManagementAllocation.amount_cents,
         m.ManagementAllocation.event_id,
-    ).all()
+    ).yield_per(512)
     note = "Bank cash counts physical banks once. Beneficiary holdings and Due From are not additional bank cash."
     bank_scope = None
     if not bank_id:
         note += " Management income and expenses include all recorded allocations in scope, including card activity and entries without a supported settlement account. Verify bank movements separately."
     else:
-        allocations, bank_scope = _bank_allocations(db, allocations, bank_id, end)
+        allocations, bank_scope = _bank_allocations(db, list(allocations), bank_id, end)
         note += " Management totals include allocations linked uniquely to this bank."
         ambiguous = bank_scope["ambiguous_allocation_count"]
         if ambiguous:
@@ -988,33 +1024,50 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
                 f"{'allocation lacks' if unlinked == 1 else 'allocations lack'} a supported settlement account link. "
                 "Single-bank totals exclude these amounts."
             )
-    accounts = _lookup(
-        db, Account, (a.account_id for a in allocations), Account.account_type
-    )
-    fund_details = _lookup(db, m.Fund, funds, m.Fund.code, m.Fund.restriction)
+    management = defaultdict(int)
+    for ident, amount, _ in allocations:
+        management[ident] += amount
+    accounts = _lookup(db, Account, management, Account.account_type)
     reviewq = db.query(m.ReviewItem).filter_by(status="open")
     if entity_id:
         reviewq = reviewq.filter_by(entity_id=entity_id)
-    if property_id or bank_id:
-        event_ids = {r["event_id"] for r in rows}
-        reviewq = reviewq.filter(m.ReviewItem.event_id.in_(event_ids))
-    reviews = [values(r) for r in reviewq.order_by(m.ReviewItem.id).limit(100)]
-    return {
+    if event_ids is not None:
+        reviewq = reviewq.filter(m.ReviewItem.event_id.in_(_bound_ids(db, event_ids)))
+    result = {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "basis": "Bank-posting management",
         "bank_scope": bank_scope,
         "bank_cash_cents": sum(balances.values()),
         "income_cents": sum(
-            a.amount_cents
-            for a in allocations
-            if accounts[a.account_id].account_type.value == "income"
+            amount
+            for ident, amount in management.items()
+            if accounts[ident].account_type.value == "income"
         ),
         "expense_cents": -sum(
-            a.amount_cents
-            for a in allocations
-            if accounts[a.account_id].account_type.value in ("expense", "cogs")
+            amount
+            for ident, amount in management.items()
+            if accounts[ident].account_type.value in ("expense", "cogs")
         ),
+    }
+    review_count = reviewq.with_entities(func.count(m.ReviewItem.id)).scalar()
+    if compact:
+        scope = {"entity_id": entity_id, "property_id": property_id, "bank_id": bank_id}
+        filters = {k: v for k, v in scope.items() if v is not None}
+        query = urlencode({"start": start, "end": end, **filters})
+        return {
+            **result,
+            "review_count": review_count,
+            "note": note,
+            "projection": projection,
+            "scope": filters,
+            "omitted_fields": ["banks", "funds", "intercompany", "review_items"],
+            "full_result_ref": "/api/portfolio/overview?" + query,
+        }
+    fund_details = _lookup(db, m.Fund, funds, m.Fund.code, m.Fund.restriction)
+    reviews = [values(r) for r in reviewq.order_by(m.ReviewItem.id).limit(100)]
+    return {
+        **result,
         "banks": [
             {
                 "account_id": k,
@@ -1045,7 +1098,7 @@ def overview(db, start, end, entity_id=None, property_id=None, bank_id=None):
             if v
         ],
         "review_items": reviews,
-        "review_count": reviewq.count(),
+        "review_count": review_count,
         "note": note,
     }
 

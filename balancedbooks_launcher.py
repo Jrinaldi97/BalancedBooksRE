@@ -120,9 +120,10 @@ def _atomic_create(path, contents):
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temporary, path)  # Atomic publication with no overwrite.
-        _sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
+    # Persist the final, single-link state expected by the credential reader.
+    _sync_directory(path.parent)
 
 
 def _private_text(path):
@@ -511,7 +512,8 @@ class NativeListener:
             self.thread = threading.Thread(target=self.server.run, daemon=True)
             self.thread.start()
             try:
-                for _ in range(300):
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
                     if not self.thread.is_alive():
                         raise RuntimeError(
                             "The local accounting service could not start."
@@ -525,7 +527,7 @@ class NativeListener:
                         finally:
                             temporary.unlink(missing_ok=True)
                         return
-                    time.sleep(0.1)
+                    self.thread.join(timeout=0.01)
                 raise RuntimeError("The local accounting service did not become ready.")
             except BaseException:
                 self.server.should_exit = True
@@ -706,6 +708,32 @@ class _DesktopServices:
                 self.desktop.stop_server(child)
 
 
+def _serve_mcp(listener, recovery=None):
+    """Allow stdio discovery while the native service opens the company."""
+    from concurrent.futures import ThreadPoolExecutor
+    from app.portfolio import mcp_server
+
+    def initialize():
+        listener.ensure()
+        mcp_server.configuration()  # Validate the credential after native setup.
+
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="BBRE-start")
+    try:
+        startup = worker.submit(initialize)
+    finally:
+        # No idle setup thread for the lifetime of a chat. The future still
+        # owns the outcome, including any failure during migration or setup.
+        worker.shutdown(wait=False)
+    mcp_server.native_startup = startup
+    mcp_server.native_preflight = listener.connect
+    mcp_server.native_recovery = recovery
+    try:
+        mcp_server.mcp.run(transport="stdio")
+    finally:
+        # Even an immediate EOF must finish setup before listener.close().
+        startup.result()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="BalancedBooksRE - private portfolio books"
@@ -848,25 +876,22 @@ def main():
         import desktop_launcher  # noqa: F401
 
     listener = NativeListener(args.data_dir, filename, args.port)
-    listener.ensure()
     if args.mcp:
         os.environ["BALANCEDBOOKS_URL"] = f"http://127.0.0.1:{args.port}"
         os.environ["BALANCEDBOOKS_TOKEN_FILE"] = str(token_path)
         try:
-            from app.portfolio import mcp_server
-
-            mcp_server.configuration()
-            mcp_server.native_preflight = listener.connect
+            recovery = None
             if sys.platform == "darwin" and getattr(sys, "frozen", False):
                 from app.portfolio.recovery import NativeRecovery
 
-                mcp_server.native_recovery = NativeRecovery(
+                recovery = NativeRecovery(
                     args.data_dir, database, token_path, Path(sys.executable)
                 )
-            mcp_server.mcp.run(transport="stdio")
+            _serve_mcp(listener, recovery)
         finally:
             listener.close()
         return 0
+    listener.ensure()
     if args.no_window:
         try:
             if listener.thread:

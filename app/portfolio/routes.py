@@ -2,6 +2,8 @@
 
 import json
 import os
+from copy import deepcopy
+from threading import Lock
 from typing import Annotated, Literal
 from functools import lru_cache
 from datetime import date
@@ -95,18 +97,39 @@ def committed_result(db, result, projection="full"):
     }
 
 
+@lru_cache(maxsize=1)
+def _binding_schema():
+    return runtime.ConnectionExpectation.model_json_schema()
+
+
+@lru_cache(maxsize=1)
+def _company_controls():
+    """Only cache the statement. Both values must be read in this snapshot."""
+    from sqlalchemy import func, select
+    from app.models.settings import Settings
+
+    company = select(Settings.value).where(Settings.key == "company_name")
+    reviews = select(func.count()).where(m.ReviewItem.status == "open")
+    return select(company.scalar_subquery(), reviews.scalar_subquery())
+
+
+# A dict return lets FastAPI serialize these JSON-native responses with
+# Pydantic. Leave mixed raw evidence and Decimal journal rows on the existing
+# encoder: changing those conversions could change receipts or expose fields.
 @router.get("/context")
 def context(
     db: Session = Depends(get_db),
-    projection: Literal["full", "compact", "identity"] = "full",
-):
+    projection: Literal["full", "compact", "identity", "startup"] = "full",
+) -> dict:
     from pathlib import Path
     from sqlalchemy import inspect, text
-    from app.models.settings import Settings
     from app import __version__, UPSTREAM_BASE_VERSION
 
+    # Command discovery is independent of the company. Do its first (cold)
+    # schema generation before pinning a SQLite read transaction.
+    catalog, contract_digest = _discovery()
     reports.read_snapshot(db)
-    company = db.query(Settings).filter_by(key="company_name").first()
+    company, review_count = db.execute(_company_controls()).one()
     database = db.connection().engine.url.database
     versions = (
         list(db.execute(text("SELECT version_num FROM alembic_version")).scalars())
@@ -115,25 +138,20 @@ def context(
     )
     session_id = runtime.company_session_id(db)
     identity = {
-        "company_name": company.value if company else None,
+        "company_name": company,
         "company_file": Path(database).name if database else None,
         "database_engine": db.get_bind().dialect.name,
         "app_version": __version__,
-        "portfolio_release": "2026.12-recovery.2.36.1.1",
+        "portfolio_release": "2026.12-runtime.2.36.2.1",
         "schema_revisions": versions,
-        "command_schema_digest": schema_digest(),
+        "command_schema_digest": contract_digest,
         "company_session_id": session_id,
         "build": runtime.BUILD_IDENTITY,
     }
-    review_count = db.query(m.ReviewItem.id).filter_by(status="open").count()
+    binding = (
+        runtime.connection_binding(session_id, contract_digest) if session_id else None
+    )
     if projection == "identity":
-        # A second read in a chat should not need the full instructions or
-        # directories. Bind the actual running build, never a manifest claim.
-        binding = (
-            runtime.connection_binding(session_id, identity["command_schema_digest"])
-            if session_id
-            else None
-        )
         return {
             "product": "BalancedBooksRE",
             "interface_version": "1",
@@ -166,7 +184,7 @@ def context(
             "payees": "Use payee_register for actual bank/card legs and payee_directory for identities. Payee metadata has a separate payee_digest. Statement labels are evidence only. Tax IDs use the local terminal.",
             "projections": ["full", "compact"],
             "disaster_recovery": "On the packaged Mac stdio connection, use create_disaster_recovery_backup with a new key and the identity binding, then disaster_recovery_status with that key. Keep the password private.",
-            "mutation_preconditions": runtime.ConnectionExpectation.model_json_schema(),
+            "mutation_preconditions": deepcopy(_binding_schema()),
             "request_status": "request_result recovers committed synchronous work. submit_operation/operation_status also persist accepted and running stages; explicitly resume interrupted work with its same key.",
             "durable_operations": {
                 "database": "sqlite",
@@ -192,6 +210,13 @@ def context(
     }
     if projection == "compact":
         return {**result, "projection": "compact"}
+    if projection == "startup":
+        return {
+            **result,
+            "projection": projection,
+            "expected_connection": binding,
+            "command_schemas": _command_names(catalog, contract_digest),
+        }
     return {
         **result,
         "entities": [svc.values(e) for e in db.query(m.Entity).order_by(m.Entity.code)],
@@ -214,18 +239,28 @@ def context(
     }
 
 
+_discovery_lock = Lock()
+
+
 @lru_cache(maxsize=8)
 def _schema_catalog(contracts):
-    return {name: contract.model_json_schema() for name, contract in contracts}
+    catalog = {name: contract.model_json_schema() for name, contract in contracts}
+    return catalog, svc.digest(catalog)
 
 
-@lru_cache(maxsize=8)
-def _schema_digest(contracts):
-    return svc.digest(_schema_catalog(contracts))
+def _discovery():
+    # lru_cache alone can run a cold fill multiple times. A plugin and a
+    # direct client may request the same schema catalog on first connection.
+    with _discovery_lock:
+        return _schema_catalog(tuple(s.CONTRACTS.items()))
+
+
+def _command_names(catalog, contract_digest):
+    return {"operations": sorted(catalog), "command_schema_digest": contract_digest}
 
 
 def schema_digest():
-    return _schema_digest(tuple(s.CONTRACTS.items()))
+    return _discovery()[1]
 
 
 @router.get("/commands")
@@ -233,7 +268,7 @@ def commands(
     operations: str | None = None,
     names_only: bool = False,
     workflow: Workflow | None = None,
-):
+) -> dict:
     if workflow is not None:
         if operations is not None:
             raise HTTPException(422, detail="Choose a workflow or specific operations")
@@ -243,14 +278,9 @@ def commands(
                 workflow=workflow, **group, command_schema_digest=schema_digest()
             )
         operations = ",".join(group["operations"])
-    if names_only and operations is None:
-        return {
-            "operations": sorted(s.CONTRACTS),
-            "command_schema_digest": schema_digest(),
-        }
-    catalog = _schema_catalog(tuple(s.CONTRACTS.items()))
+    catalog, contract_digest = _discovery()
     if operations is None:
-        return catalog
+        return _command_names(catalog, contract_digest) if names_only else catalog
     names = operations.split(",")
     if (
         not 1 <= len(names) <= 20
@@ -261,7 +291,7 @@ def commands(
             422, detail="Choose 1 to 20 unique supported operation names"
         )
     if names_only:
-        return {"operations": names, "command_schema_digest": schema_digest()}
+        return {"operations": names, "command_schema_digest": contract_digest}
     return {name: catalog[name] for name in names}
 
 
@@ -470,11 +500,14 @@ def overview(
     property_id: _RecordId | None = None,
     bank_id: _RecordId | None = None,
     db: Session = Depends(get_db),
-):
+    projection: Literal["full", "compact"] = "full",
+) -> dict:
     end = end or date.today()
     start = start or date(end.year, 1, 1)
     try:
-        return reports.overview(db, start, end, entity_id, property_id, bank_id)
+        return reports.overview(
+            db, start, end, entity_id, property_id, bank_id, projection=projection
+        )
     except svc.Problem as exc:
         raise error(exc) from exc
 
@@ -1167,11 +1200,12 @@ def verification_export(
     limit: int = Query(default=100, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
-):
+    projection: runtime.Projection = "full",
+) -> dict:
     from app.portfolio.verification_export import verification_export as export
 
     try:
-        return export(db, after_id, limit, expected_book_digest)
+        return export(db, after_id, limit, expected_book_digest, projection=projection)
     except svc.Problem as exc:
         raise error(exc) from exc
 
@@ -1184,7 +1218,7 @@ def review_register(
     status: str | None = None,
     code: str | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.agent_exports import review_register as read
 
     try:
@@ -1269,6 +1303,7 @@ def transaction_register(
     account_ids: list[_RecordId] | None = Query(None, max_length=100),
     counts_only: bool = False,
     db: Session = Depends(get_db),
+    projection: runtime.Projection = "full",
 ):
     from app.portfolio.transaction_register import register_page
 
@@ -1283,6 +1318,7 @@ def transaction_register(
             entity_ids,
             account_ids,
             counts_only,
+            projection=projection,
         )
     except svc.Problem as exc:
         raise error(exc) from exc
@@ -1417,7 +1453,7 @@ def payee_register(
     direction: Literal["to", "from"] | None = None,
     search: str | None = Query(None, min_length=1, max_length=250, pattern=r"\S"),
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.payees import register
 
     try:
@@ -1466,7 +1502,7 @@ def bank_accounts(
     expected_book_digest: str | None = None,
     as_of: date | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.bank_accounts import bank_accounts as overview
 
     try:
@@ -1489,7 +1525,7 @@ def payee_summary(
     metric: PayeeMetric | None = None,
     payee_id: _RecordId | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.payees import summary
 
     try:
@@ -1526,7 +1562,7 @@ def property_summary(
     period: Period | None = None,
     metric: PropertyMetric | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.property_summary import summary
 
     try:
@@ -1561,7 +1597,7 @@ def check_register(
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.check_register import register
 
     try:
@@ -1629,7 +1665,7 @@ def shortage_register(
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.shortage_register import register
 
     try:
@@ -1700,7 +1736,7 @@ def statement_activity(
     limit: int = Query(50, ge=1, le=200),
     params: dict = Depends(_report_scope),
     db: Session = Depends(get_db),
-):
+) -> dict:
     try:
         return statement_pack.activity(
             db, account_id, offset=offset, limit=limit, **params
@@ -1832,7 +1868,7 @@ def open_item_register(
     limit: int = Query(50, ge=1, le=200),
     expected_book_digest: str | None = None,
     db: Session = Depends(get_db),
-):
+) -> dict:
     from app.portfolio.open_items import register
 
     try:

@@ -1,4 +1,13 @@
 {
+  "2.36.2": {
+    "title": "Faster BalancedBooksRE connections and reports",
+    "items": [
+      "Reconnect the Mac app and BBRE plugin to check the company and available commands in one call.",
+      "Large transaction registers, payee searches and financial reports read less data.",
+      "Updated SQLite indexes let the company reuse freed space. A separate verified copy can return space to disk.",
+      "BBRE checks private credentials and the recovery archive before reporting its location."
+    ]
+  },
   "2.36.1": {
     "title": "BalancedBooksRE encrypted recovery backups for Mac",
     "items": [
